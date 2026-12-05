@@ -18,6 +18,7 @@
 #include <stdbool.h>
 #include <sys/board/input.h>
 #include <sys/systm.h>
+#include "time.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
@@ -130,8 +131,10 @@ static int
 s39_obs_read(struct s39_hw *h, int apid, uint8_t off, uint8_t *val)
 {
 	volatile uint32_t *o = (volatile uint32_t *)(h->spmi_obs + 0x20 * apid);
-	o[0] = (13u << 27) | ((uint32_t)off << 4) | 0u;
 	uint32_t st = 0;
+
+	hakios_spmi_lock();
+	o[0] = (13u << 27) | ((uint32_t)off << 4) | 0u;
 	for (int t = 0; t < 2000000; t++) {
 		st = o[2];
 		if (st & 1) {
@@ -140,27 +143,37 @@ s39_obs_read(struct s39_hw *h, int apid, uint8_t off, uint8_t *val)
 	}
 	if ((st & 1) && !(st & 0xe)) {
 		*val = o[6] & 0xff;
+		hakios_spmi_unlock();
 		return 0;
 	}
-	return -(int)(st & 0xf);
+	hakios_spmi_unlock();
+	return (st & 0xf) ? -(int)(st & 0xf) : -1;
 }
 
 static int
 s39_chwn(struct s39_hw *h, int apid, uint32_t opc, uint8_t off, uint8_t val)
 {
 	volatile uint32_t *w = (volatile uint32_t *)(h->spmi_chn + 0x1000 * apid);
+	uint32_t st = 0;
+
+	hakios_spmi_lock();
 	w[4] = val;                                /* WDATA +0x10 */
 	w[0] = (opc << 27) | ((uint32_t)off << 4); /* CMD +0x00 */
 	for (int t = 0; t < 1000000; t++) {
-		if (w[2] & 1) {
-			return 0;                  /* STATUS +0x08 */
+		st = w[2];                         /* STATUS +0x08 */
+		if (st & 1) {
+			break;
 		}
 	}
-	return -1;
+	hakios_spmi_unlock();
+	if ((st & 1) && !(st & 0xe)) {
+		return 0;
+	}
+	return (st & 0xf) ? -(int)(st & 0xf) : -1;
 }
 
 static int
-s39_avdd(struct s39_hw *h)
+s39_avdd(struct s39_hw *h, int *apid_out)
 {
 	uintptr_t core = h->spmi_core;
 	unsigned cnt = s39_rd(core + 4) & 0x7ff;
@@ -175,23 +188,32 @@ s39_avdd(struct s39_hw *h)
 	if (apid < 0) {
 		return -1;
 	}
+	if (apid_out != NULL) {
+		*apid_out = apid;
+	}
 	h->last_status = (uint32_t)apid;
-	(void)s39_chwn(h, apid, 0, 0x46, 0x00); /* AVDD off */
+	if (s39_chwn(h, apid, 0, 0x46, 0x00) != 0) { /* AVDD off */
+		return -2;
+	}
 	s39_delay(100000);
 	static const struct { uint8_t off, val; } seq[] = {
 		{0x40, 0x02}, {0x41, 0x01}, {0x42, 0x04}, {0x43, 0x00},
 		{0x44, 0x80}, {0x45, 0x01}, {0x46, 0x80},
 	};
 	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
-		(void)s39_chwn(h, apid, 0, seq[i].off, seq[i].val);
+		if (s39_chwn(h, apid, 0, seq[i].off, seq[i].val) != 0) {
+			return -3;
+		}
 	}
 	uint8_t post[7] = { 0 };
 	for (unsigned i = 0; i < 7; i++) {
-		s39_obs_read(h, apid, (uint8_t)(0x40 + i), &post[i]);
+		if (s39_obs_read(h, apid, (uint8_t)(0x40 + i), &post[i]) != 0) {
+			return -4;
+		}
 	}
 	printf("s3910: avdd gpio3(0x98a) real: 40=%02x 41=%02x 42=%02x 43=%02x 44=%02x 45=%02x 46=%02x\n",
 	    post[0], post[1], post[2], post[3], post[4], post[5], post[6]);
-	return 0;
+	return (post[6] & 0x80) ? 0 : -5;
 }
 
 /* One 3-command AMC vote through an idle ACTIVE TCS slot. */
@@ -235,9 +257,7 @@ s39_tcs_vote(struct s39_hw *h, const uint32_t addrs[3], const uint32_t values[3]
 		s39_delay(100);
 	}
 	h->last_status = s39_rd(base + 4);
-	if (i == 2000) {
-		return -13;
-	}
+	int rc = (i == 2000) ? -13 : 0;
 	s39_wr(t + 0x24, 0x10000);
 	s39_wr(t + 0x24, 0);
 	s39_wr(t + 0x2c, 0);
@@ -250,8 +270,10 @@ s39_tcs_vote(struct s39_hw *h, const uint32_t addrs[3], const uint32_t values[3]
 		}
 	}
 	s39_wr(t + 0x24, control);
-	return 0;
+	return rc;
 }
+
+static int s39_avdd_apid = -1;
 
 static int
 s39_power(struct s39_hw *h)
@@ -269,7 +291,11 @@ s39_power(struct s39_hw *h)
 	if (rc) {
 		return rc;
 	}
-	s39_avdd(h);
+	rc = s39_avdd(h, &s39_avdd_apid);
+	if (rc) {
+		printf("s3910: avdd failed rc=%d\n", rc);
+		return rc;
+	}
 	s39_delay(200000);
 	return 0;
 }
@@ -424,12 +450,13 @@ s39_decode_frame(const uint8_t *rep, unsigned rep_len, struct s39_obj objs[10], 
 	unsigned rep_bits = rep_len * 8;
 	unsigned off = 0, num_active = 0, have_num = 0;
 	unsigned seen = 0, idx = 0, loop_next = 0, objects = 0;
+	unsigned steps = 0, max_steps = rep_cfg_len * 16u + 16u;
 	struct s39_obj cur = { 0, 0, 0, 0 };
 	int cur_valid = 0;
 	*mask = 0;
 	memset(objs, 0, 10 * sizeof(*objs));
 
-	while (idx < rep_cfg_len) {
+	while (idx < rep_cfg_len && steps++ < max_steps) {
 		unsigned code = rep_cfg[idx++];
 		switch (code) {
 		case 0x00:
@@ -651,15 +678,13 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 		goto failed;
 	}
 
-	long last_report = 0, recovering = 0;
+	uint64_t last_report_us = now_us(), recover_until_us = 0;
 	for (unsigned tick = 0;; tick++) {
-		if (active && !recovering && (long)tick - last_report > 500) {
-			recovering = 2000;
+		uint64_t t_now = now_us();
+		if (active && t_now >= recover_until_us && (t_now - last_report_us) > 500000ULL) {
+			recover_until_us = t_now + 2000000ULL;
 			s39_recover(h);
-			last_report = tick;
-		}
-		if (recovering) {
-			recovering--;
+			last_report_us = now_us();
 		}
 		if (!s39_get(h, 162) || tick % 20 == 0) {
 			rc = s39_read(h);
@@ -667,9 +692,10 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 				if (rc < 0) {
 					if (++errors >= 20) {
 						errors = 0;
-						recovering = 2000;
+						recover_until_us = now_us() + 2000000ULL;
 						s39_recover(h);
-						last_report = tick;
+						last_report_us = now_us();
+						rc = 0;
 						continue;
 					}
 					bad++;
@@ -678,7 +704,8 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 					if (rc == 0x11) {
 						struct s39_obj point[10];
 						unsigned mask = 0;
-						if (s39_decode_frame(h->data, h->length, point, &mask)) {
+						if (fw_max_x == 0 || fw_max_y == 0 ||
+						    s39_decode_frame(h->data, h->length, point, &mask)) {
 							bad++;
 							release_all();
 						} else {
@@ -696,7 +723,7 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 							}
 							active = mask;
 							reports++;
-							last_report = tick;
+							last_report_us = now_us();
 							if (reports <= 20) {
 								printf("s3910: report=%u active=%#x\n", reports, active);
 							}
@@ -704,7 +731,7 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 					} else if (rc == 0x10) {
 						release_all();
 						s39_recover(h);
-						last_report = tick;
+						last_report_us = now_us();
 					} else if (rc == 0x12) {
 						delta_frames++;
 						int n = (int)h->length / 2;
@@ -745,6 +772,13 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 		s39_delay(1000);
 	}
 failed:
+	release_all();
+	if (h->gpio != 0) {
+		s39_set(h, 161, 0);
+	}
+	if (h->spmi_chn != 0 && s39_avdd_apid >= 0) {
+		(void)s39_chwn(h, s39_avdd_apid, 0, 0x46, 0x00);
+	}
 	printf("s3910: stopped rc=%d header=%02x %02x %02x %02x\n", rc,
 	    h->header[0], h->header[1], h->header[2], h->header[3]);
 	thread_terminate(current_thread());

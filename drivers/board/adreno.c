@@ -4332,6 +4332,10 @@ hakios_display_scan_start(void)
 	if (scan_ready) {
 		return true;
 	}
+	extern void hakios_disp_clock_lock(void);
+	extern void hakios_disp_clock_unlock(void);
+	bool ok = false;
+
 	if (!hakios_board_has(HAKIOS_HAS_DISPLAY_SCAN) || !display_layout_known()) {
 		return false;                   /* (the board does not say where) */
 	}
@@ -4340,24 +4344,31 @@ hakios_display_scan_start(void)
 	if (gcc.base == 0 || dispcc.base == 0) {
 		return false;
 	}
+	hakios_disp_clock_lock();
 	clock = rd(gcc.base + GCC_DISP_AHB_CBCR);
 	if (!(clock & CBCR_ENABLE)) {
 		wr(gcc.base + GCC_DISP_AHB_CBCR, clock | CBCR_ENABLE);
 		sleep_ms(10);
 		if (!(rd(gcc.base + GCC_DISP_AHB_CBCR) & CBCR_ENABLE)) {
-			return false;
+			goto out_unlock;
 		}
 	}
 	if (!(rd(dispcc.base + DISPCC_MDSS_CORE_GDSCR) & GDSC_POWER_ON)) {
-		return false;
+		goto out_unlock;
 	}
 	clock = rd(dispcc.base + DISPCC_MDSS_AHB_CBCR);
 	if (clock & CBCR_OFF) {
 		wr(dispcc.base + DISPCC_MDSS_AHB_CBCR, clock | CBCR_ENABLE);
 		sleep_ms(10);
 		if (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF) {
-			return false;
+			goto out_unlock;
 		}
+	}
+	ok = true;
+out_unlock:
+	hakios_disp_clock_unlock();
+	if (!ok) {
+		return false;
 	}
 	disp_intf = (struct block){ "intf1", display->intf_page, 0x1000 };
 	need(&disp_intf);

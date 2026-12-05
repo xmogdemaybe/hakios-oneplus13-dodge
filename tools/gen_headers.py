@@ -151,7 +151,10 @@ def main(argv=None):
         return 2
     for warning in warnings:
         print(f'gen_headers: kconfig: {warning}', file=sys.stderr)
-    written = write(out / 'kconfig.h', kconfig.header(configuration, values, paths))
+    rev = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', '--short', 'HEAD'],
+                         capture_output=True, text=True).stdout.strip() or 'unknown'
+    header_text = kconfig.header(configuration, values, paths) + f'#define HAKIOS_GIT_REV "{rev}"\n'
+    written = write(out / 'kconfig.h', header_text)
     print(f'gen_headers: {out}/kconfig.h: {sum(values.values())} of {len(values)} symbols on '
           f'({", ".join(p.stem for p in paths) or "every default"}){"" if written else ", as it was"}')
     return 0

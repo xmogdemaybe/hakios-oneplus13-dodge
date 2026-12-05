@@ -70,10 +70,28 @@ say(const char *format, ...)
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
 	if (n > (int)sizeof(line) - 1) {
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+}
+
+static bool
+has_bootarg(const char *args, const char *token)
+{
+	size_t len = strlen(token);
+	const char *p = args;
+
+	while ((p = strstr(p, token)) != NULL) {
+		if ((p == args || p[-1] == ' ') && (p[len] == '\0' || p[len] == ' ')) {
+			return true;
+		}
+		p += len;
+	}
+	return false;
 }
 
 /* Replace one entry of a virtual table (unslid address `slot`) that must now hold `expected`. */
@@ -677,8 +695,10 @@ window_server_fixes(void)
 				    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
 					*insn = 0xd503201fU; /* nop: skip push_surface slist->end() assert on 23G90 SW */
 					sys_icache_invalidate(insn, sizeof(*insn));
-					vm_protect(mach_task_self(), page, vm_page_size, FALSE,
-					    VM_PROT_READ | VM_PROT_EXECUTE);
+					if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+					    VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS) {
+						say("hakios: 23G90 push_surface page restore failed\n");
+					}
 					say("hakios: 23G90 push_surface assert skipped at 0x183f0f21c\n");
 				} else {
 					say("hakios: 23G90 push_surface page not writable\n");
@@ -3100,18 +3120,19 @@ hakios_init(void)
 	}
 	slide = (uintptr_t)cache - CACHE_BASE;
 	if (strcmp(name, "SpringBoard") == 0) {
-		char arguments[1024] = "";
+		char arguments[2048] = "";
 		size_t size = sizeof(arguments) - 1;
 
 		/* boot-arg waitstack=sb: the sampler in SpringBoard instead (its image made with WAITSTACK_SB=1, root26-darwin.sh),
 		 * and its main thread's long run loop turns profiled (ws_turn_say) */
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "waitstack=sb") != NULL) {
+		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
+		    (has_bootarg(arguments, "waitstack=sb") || has_bootarg(arguments, "waitstack=sbfull"))) {
 			const pthread_t me = pthread_self();   /* (the constructor runs on the main thread) */
 
 			ws_main_hi = (uintptr_t)pthread_get_stackaddr_np(me);
 			ws_main_lo = ws_main_hi - pthread_get_stacksize_np(me);
 			ws_turn_on = true;
-			ws_full_on = strstr(arguments, "waitstack=sbfull") != NULL;
+			ws_full_on = has_bootarg(arguments, "waitstack=sbfull");
 			if (strstr(arguments, "waitstack_ms=") != NULL) {
 				ws_turn_ms = strtoull(strstr(arguments, "waitstack_ms=") + strlen("waitstack_ms="), NULL, 10);
 			}
@@ -3124,7 +3145,7 @@ hakios_init(void)
 		return;
 	}
 	if (strcmp(name, "backboardd") == 0) {
-		char arguments[1024] = "";
+		char arguments[2048] = "";
 		size_t size = sizeof(arguments) - 1;
 
 		coremotion_orientation_fix(slide, say);
@@ -3136,7 +3157,7 @@ hakios_init(void)
 		 * (CADeviceUseVBL()); on the iPhone X it runs a timer of its own instead (CADisplayTimer),
 		 * whose phase it would set from the frame timings of a display driver this one is not.
 		 */
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "ca_vbl=1") != NULL) {
+		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && has_bootarg(arguments, "ca_vbl=1")) {
 			setenv("CA_FORCE_TIMER", "1", 1);
 			say("hakios: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
 		}
@@ -3177,6 +3198,10 @@ hakios_init(void)
 			setting[length] = 0;
 			if ((equals = strchr(setting, '=')) != NULL) {
 				*equals = 0;
+				if (strncmp(setting, "CA_", 3) != 0) {
+					say("hakios: caenv: ignoring non-CA_ variable %s\n", setting);
+					continue;
+				}
 				setenv(setting, equals + 1, 1);
 				say("hakios: caenv: %s=%s for the window server\n", setting, equals + 1);
 			}

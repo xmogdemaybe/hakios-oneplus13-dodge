@@ -11,6 +11,7 @@ sed_inplace() {
 }
 BUILD=${BUILD:-$(python3 -c "import plistlib, sys; print(plistlib.load(open(sys.argv[1], 'rb'))['ProductBuildVersion'])" "$IOS/BuildManifest.plist")}
 O=$OBJ
+rm -rf "$O"
 mkdir -p "$O" "$O/src"
 cp "$US"/src/*.c "$O/src/"
 cp "$US"/src/*.h "$O/src/"
@@ -33,11 +34,22 @@ case $BUILD in
 *)	echo "inj26.sh: no SpringBoard addresses for $BUILD: those hooks will be left alone" >&2
 	SB_ACTIVATION='' SB_SETUP='' SB_SNAPSHOT_FORMAT='' SB_LONG_PRESS='' SB_POSTER='' ;;
 esac
-[ -z "$SB_ACTIVATION" ] || sed_inplace -e "s/0x1c4bc8dfcUL/${SB_ACTIVATION}UL/" -e "s/0x1c4cdd3a4UL/${SB_SETUP}UL/" "$O/src/inject_sb.c"
-[ -z "$SB_SNAPSHOT_FORMAT" ] || sed_inplace -e "s/0x1f1c91480UL/${SB_SNAPSHOT_FORMAT}UL/" "$O/src/inject_sb.c"
-[ -z "$SB_LONG_PRESS" ] || sed_inplace -e "s/0x1c4f6ab44UL/${SB_LONG_PRESS}UL/" "$O/src/inject_sb.c"
-[ -z "$SB_POSTER" ] || sed_inplace -e "s/0x1c507e0fcUL/${SB_POSTER}UL/" "$O/src/inject_sb.c"
-[ "$BUILD" != "24B119" ] || sed_inplace -e 's/"SBMainDisplayPolicyAggregator"/"SBPolicyAggregator"/' "$O/src/inject_sb.c"
+sed_checked() {
+	local file=$1 old=$2 new=$3
+	grep -qF "$old" "$file" || { echo "inj26.sh: expected pattern not found in $file: $old" >&2; exit 1; }
+	sed_inplace -e "s/$old/$new/" "$file"
+	grep -qF "$new" "$file" || { echo "inj26.sh: replacement failed in $file: $new" >&2; exit 1; }
+}
+if [ -n "$SB_ACTIVATION" ]; then
+	sed_checked "$O/src/inject_sb.c" "0x1c4bc8dfcUL" "${SB_ACTIVATION}UL"
+	sed_checked "$O/src/inject_sb.c" "0x1c4cdd3a4UL" "${SB_SETUP}UL"
+	sed_checked "$O/src/inject_sb.c" "0x1f1c91480UL" "${SB_SNAPSHOT_FORMAT}UL"
+	sed_checked "$O/src/inject_sb.c" "0x1c4f6ab44UL" "${SB_LONG_PRESS}UL"
+	sed_checked "$O/src/inject_sb.c" "0x1c507e0fcUL" "${SB_POSTER}UL"
+fi
+if [ "$BUILD" = "24B119" ]; then
+	sed_checked "$O/src/inject_sb.c" '"SBMainDisplayPolicyAggregator"' '"SBPolicyAggregator"'
+fi
 $DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios.dylib" "$O/src/inject.c"
 # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)

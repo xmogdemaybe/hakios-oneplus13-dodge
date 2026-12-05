@@ -82,6 +82,19 @@ number_of(CFTypeRef value, double *out)
 	return false;
 }
 
+/* a number, or a CFDictionary containing "Brightness" as a number */
+static bool
+brightness_of(CFTypeRef value, double *out)
+{
+	if (number_of(value, out)) {
+		return true;
+	}
+	if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		return number_of(CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness")), out);
+	}
+	return false;
+}
+
 static bool
 key_is(CFTypeRef key, CFStringRef name)
 {
@@ -91,7 +104,7 @@ key_is(CFTypeRef key, CFStringRef name)
 static void
 trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 {
-	char k[96] = "?", line[256];
+	char k[96] = "?", desc[160] = "not a number", line[320];
 	double number = 0;
 
 	if (!trace) {
@@ -102,9 +115,25 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 	}
 	if (number_of(value, &number)) {
 		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s = %g\n", process, class_names[which], what, k, number);
+	} else if (value != NULL) {
+		CFStringRef cfdesc = CFCopyDescription(value);
+
+		if (cfdesc != NULL) {
+			CFIndex used = 0;
+
+			CFStringGetBytes(cfdesc, CFRangeMake(0, CFStringGetLength(cfdesc)), kCFStringEncodingUTF8,
+			    '?', false, (UInt8 *)desc, sizeof(desc) - 1, &used);
+			desc[used] = '\0';
+			for (CFIndex i = 0; i < used; i++) {
+				if (desc[i] == '\n' || desc[i] == '\r' || desc[i] == '\t') {
+					desc[i] = ' ';
+				}
+			}
+			CFRelease(cfdesc);
+		}
+		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s (%s)\n", process, class_names[which], what, k, desc);
 	} else {
-		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s%s\n", process, class_names[which], what, k,
-		    value != NULL ? " (not a number)" : "");
+		snprintf(line, sizeof(line), "hakios-brightness: %s: %s %s %s\n", process, class_names[which], what, k);
 	}
 	say(line);
 }
@@ -115,10 +144,10 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 {
 	double number;
 
-	if (!number_of(value, &number)) {
-		return;
-	}
 	if (key_is(key, CFSTR("DisplayBrightness"))) {
+		if (!brightness_of(value, &number)) {
+			return;
+		}
 		/*
 		 * (kept to 0..1 as a double, before it is made an integer: one out of an int's range does not convert,
 		 * and a NaN, which no comparison keeps out, became level 0 -- a dark panel -- on this processor)
@@ -129,6 +158,9 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
 		write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
+		if (!number_of(value, &number)) {
+			return;
+		}
 		write_value("hw.backlight.auto", number != 0.0);
 	}
 }

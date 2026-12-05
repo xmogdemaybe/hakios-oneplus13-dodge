@@ -15,6 +15,7 @@
 		panel-mode = "command";
 		min = <8>;
 		max = <3515>;
+		restore = <1000>;
 		bytes = <2>;
 		byte-order = "msb-first";
 	};

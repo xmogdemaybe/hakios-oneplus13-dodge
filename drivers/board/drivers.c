@@ -74,6 +74,9 @@ void
 hakios_drivers_init(void)
 {
 	/* (a kernel made without some drivers says so first: a part that does nothing for that is not a fault) */
+#ifdef HAKIOS_GIT_REV
+	hakios_say("hakios: build %s\n", HAKIOS_GIT_REV);
+#endif
 	if (KCONFIG_OFF[0] != 0) {
 		hakios_say("kconfig: made of %s, without %s\n", KCONFIG_MADE_OF, KCONFIG_OFF);
 	}

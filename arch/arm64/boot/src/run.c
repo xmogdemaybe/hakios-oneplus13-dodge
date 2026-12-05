@@ -41,7 +41,7 @@ static int cores_left_on;
 
 /*
  * OnePlus 13 (dodge, SM8750): vote disp_cc_mdss_ahb_clk through UEFI's display clock protocol and
- * mark DSI0 (0x0ae94000) UC | RUNTIME before handing off to XNU so backlight (DCS 0x51) can reach
+ * mark DSI0 (0x0ae94000) UC | XP before handing off to XNU so backlight (DCS 0x51) can reach
  * the controller without touching raw clock registers before the display bus is voted.
  */
 static void
@@ -58,6 +58,7 @@ dodge_dsi_ahb_vote(void)
 		efi_status (EFIAPI *get_frequency)(struct dodge_display_clock *, uint64_t, uint32_t *);
 	} *clk = NULL;
 	efi_status s = BS->locate_protocol(&clock_guid, NULL, (void **)&clk);
+	int clocks_on = 1;
 
 	print("dodge-dsi-ahb: clock locate=%x revision=%x\n", s, clk ? clk->revision : 0);
 	if (EFI_ERROR(s) || !clk || clk->revision != 0x1000b || !clk->get_id || !clk->is_on || !clk->enable) {
@@ -76,8 +77,12 @@ dodge_dsi_ahb_vote(void)
 			c = clk->is_on(clk, id, &on);
 			print("dodge-dsi-ahb: %s id=%x enable=%x on-status=%x on=%d\n",
 			    clk_names[i], id, en, c, (uint64_t)on);
+			if (EFI_ERROR(en) || EFI_ERROR(c) || !on) {
+				clocks_on = 0;
+			}
 		} else {
 			print("dodge-dsi-ahb: %s lookup=%x is_on=%x\n", clk_names[i], a, c);
+			clocks_on = 0;
 		}
 	}
 
@@ -90,11 +95,29 @@ dodge_dsi_ahb_vote(void)
 	if (!EFI_ERROR(s) && cpu && cpu->attrs) {
 		efi_status s2 = cpu->attrs(cpu, 0x0ae94000UL, 4096, 0x4001UL);
 		print("dodge-dsi-ahb: cpu attrs dsi=%x\n", s2);
-		if (!EFI_ERROR(s2)) {
+		if (clocks_on && !EFI_ERROR(s2)) {
 			__asm__ volatile ("dsb sy" ::: "memory");
 			print("dodge-dsi-ahb: dsi_ver=%x\n", (uint64_t)*(volatile uint32_t *)0x0ae94000UL);
 		}
 	}
+}
+
+static uint64_t
+core_to_mpidr(const struct platform *plat, int core)
+{
+	if (str_eq(plat->name, "dodge") && core >= 6) {
+		return 0x10000ULL | ((uint64_t)(core - 6) << 8);
+	}
+	return (uint64_t)core << plat->core_shift;
+}
+
+static int
+mpidr_to_core(const struct platform *plat, uint64_t mpidr)
+{
+	if (str_eq(plat->name, "dodge") && (mpidr & 0xffff0000ULL) == 0x10000ULL) {
+		return 6 + (int)((mpidr >> 8) & 0xff);
+	}
+	return (int)(mpidr >> plat->core_shift);
 }
 
 static int
@@ -222,7 +245,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+			kernel_mpidr = core_to_mpidr(PLAT, c[8] - '0');
 		}
 		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
@@ -358,11 +381,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		for (const char *m = " lowdma_mb="; *m; m++) {
 			text[k++] = *m;
 		}
-		if ((LOW_DMA_SIZE >> 20) >= 100) {
-			text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) / 100);
+		uint64_t mb = LOW_DMA_SIZE >> 20;
+		char mb_buf[16];
+		int mlen = 0;
+		do {
+			mb_buf[mlen++] = (char)('0' + (mb % 10));
+			mb /= 10;
+		} while (mb > 0 && mlen < (int)sizeof(mb_buf));
+		while (mlen > 0) {
+			text[k++] = mb_buf[--mlen];
 		}
-		text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) / 10 % 10);
-		text[k++] = (char)('0' + (LOW_DMA_SIZE >> 20) % 10);
 		text[k++] = ' ';
 		text[k] = 0;
 		for (const char *c = text; *c && n < BOOT_LINE_LENGTH - 1; c++) {
@@ -386,8 +414,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 	}
 	if (wdt_armed) {
-		for (const char *c = "hv_wdt_pet=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-			ba->commandLine[n++] = *c;
+		int has_wdt = 0;
+		for (const char *c = pi.cmdline; *c; c++) {
+			if (starts_with(c, "hv_wdt_pet=") && (c == pi.cmdline || c[-1] == ' ')) {
+				has_wdt = 1;
+				break;
+			}
+		}
+		if (!has_wdt) {
+			for (const char *c = "hv_wdt_pet=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+				ba->commandLine[n++] = *c;
+			}
 		}
 	}
 	if (block_enabled) {
@@ -649,16 +686,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
+	int cpu_count = 1, boot_core = mpidr_to_core(plat, kernel_mpidr);
 
 	if (more_cores) {
 		for (int distance = 1; distance < plat->cores; distance++) {
 			for (int side = 0; side < 2; side++) {
 				int core = side == 0 ? boot_core + distance : boot_core - distance;
-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
+				uint64_t mpidr;
 				int64_t state;
 
-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
+				if (core < 0 || core >= plat->cores) {
+					continue;
+				}
+				mpidr = core_to_mpidr(plat, core);
+				if (mpidr == this_mpidr) {
 					continue;
 				}
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
@@ -693,7 +734,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
 		/* the kernel's Edge scheduler places threads by the cluster type: E for the slower cores, P for the rest
 		 * (XNU's ml_parse_cpu_topology reads it as a number, 'E' or 'P') */
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		int core_idx = mpidr_to_core(plat, cpu_mpidr[i]);
+		if (core_idx >= 0 && core_idx < 32 && (plat->small_cores & (1u << core_idx))) {
 			dt_prop_u32(&w, "small-core", 1);
 			dt_prop_u32(&w, "cluster-type", 'E');
 		} else {
