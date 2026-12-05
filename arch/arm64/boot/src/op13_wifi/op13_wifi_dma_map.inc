@@ -40,9 +40,9 @@ static int op13_wifi_dma_map(void)
  for(unsigned i=0;i<p->matches;i++){smrs[i]=g[(0x800+4*i)/4];s2crs[i]=g[(0xc00+4*i)/4];}
  if(op13_wifi_smmu_choose(g[0],g[8],g[9],smrs,s2crs,&check)||check.slot!=p->slot||check.context!=p->context)return -3;
  if(op13_wifi_dma_cb_read(0)&1)return -3;
- uint64_t pool_alloc=0xac0000000ULL,tables=0xac8000000ULL;
- /* Keep the 128 MiB pool + 264 KiB page tables in UEFI's upper tail above XNU's
-  * 0x8c0000000..0xab0000000 MAX_MEM_SIZE window (40-bit SMMU outputs, <64 GiB). */
+ uint64_t pool_alloc=0x890000000ULL,tables=0x898000000ULL;
+ /* Keep the 128 MiB pool + 264 KiB page tables in UEFI's separate 760 MiB free block
+  * (0x880000000..0x8af8fe000) below XNU's 0x8c0000000..0xb00000000 window (<64 GiB). */
  efi_status s=BS->allocate_pages(AllocateAddress,EfiLoaderData,OP13_WIFI_DMA_BYTES/4096,&pool_alloc);
  if(EFI_ERROR(s))return -4;
  uint64_t pool=pool_alloc;
