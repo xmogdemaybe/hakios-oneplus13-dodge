@@ -54,9 +54,12 @@ jobs:
           asset = next(a for a in rel['assets'] if a['name'].endswith('linux_x86_64.tar.gz'))
           print(asset['browser_download_url'])
           ")
-          curl -fsSL "$IPSW_TAR_URL" | tar -xz -C /tmp ipsw
-          sudo install -m 0755 /tmp/ipsw /usr/local/bin/ipsw
-          rm -f /tmp/ipsw
+          mkdir -p /tmp/ipsw-unpack
+          curl -fsSL "$IPSW_TAR_URL" | tar -xz -C /tmp/ipsw-unpack
+          IPSW_BIN=$(find /tmp/ipsw-unpack -type f -name ipsw | head -1)
+          [ -x "$IPSW_BIN" ] || chmod +x "$IPSW_BIN"
+          sudo install -m 0755 "$IPSW_BIN" /usr/local/bin/ipsw
+          rm -rf /tmp/ipsw-unpack
           7z | head -3
           ipsw version
 
