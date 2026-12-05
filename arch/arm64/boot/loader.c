@@ -52,8 +52,13 @@
 #include "src/unit.c"             /* this unit's identity: serial numbers, ECID, addresses, from one seed */
 #include "src/window.c"           /* the kernel's memory: the firmware's map and the block chosen from it */
 #include "src/pac.c"              /* pointer authentication of the kernel image: keys, and the image's pointers signed */
+static int op13_wifi_boot_ready;
+static uint64_t op13_wifi_lease_page(void);
+static int op13_wifi_publish_transfer(void);
+
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
 #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
+#include "src/op13_wifi_loader.c" /* WCN7850 PCIe + MHI bring-up and DMA lease handoff */
 #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */

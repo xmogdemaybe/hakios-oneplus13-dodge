@@ -9,7 +9,8 @@ fb_command(char *cmd)
 	{
 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
-		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
+		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap") ||
+		    starts_with(cmd, "oem op13-wifi"))) {
 			fb_reply("FAIL", "a kernel is running (oem stop ends it)");
 		} else if (starts_with(cmd, "oem stop")) {
 			/* the kernel looks at this once a second and comes back as it does when its time is up */
@@ -365,6 +366,41 @@ fb_command(char *cmd)
 			/* the firmware's memory map into the log (then "oem log" and fetch it) */
 			print_memory_map();
 			fb_reply("OKAY", "");
+		} else if (str_eq(cmd, "oem op13-wifi-map")) {
+			log_len = 0;
+			int rc = op13_wifi_map_registers();
+			fb_reply(rc ? "FAIL" : "OKAY", rc ? "map failed" : "PCIe MMIO mapped");
+		} else if (str_eq(cmd, "oem op13-wifi-rails")) {
+			log_len = 0;
+			int rc = op13_wifi_rails_vote();
+			fb_reply(rc ? "FAIL" : "OKAY", rc ? "rails failed" : "rails voted");
+		} else if (str_eq(cmd, "oem op13-wifi-clocks")) {
+			log_len = 0;
+			const char *err = op13_wifi_clocks_on();
+			fb_reply(err ? "FAIL" : "OKAY", err ? err : "clocks on");
+		} else if (str_eq(cmd, "oem op13-wifi-link")) {
+			log_len = 0;
+			op13_wifi_mhi_survey();
+			fb_reply(op13_wifi_mhi_ready ? "OKAY" : "FAIL", op13_wifi_mhi_ready ? "MHI survey ready" : "survey failed");
+		} else if (starts_with(cmd, "oem op13-wifi-smmu ")) {
+			const char *step_n = cmd + 19;
+			if (step_n[0] < '0' || step_n[0] > '9' || step_n[1]) {
+				fb_reply("FAIL", "step");
+				return;
+			}
+			log_len = 0;
+			int rc = op13_wifi_smmu_step(step_n[0] - '0');
+			fb_reply(rc ? "FAIL" : "OKAY", rc ? "step failed; inspect log" : "step complete");
+		} else if (str_eq(cmd, "oem op13-wifi-transfer-prepare")) {
+			log_len = 0;
+			int rc = op13_wifi_transfer_prepare();
+			if (!rc) {
+				download_to_wmi = 0;
+				op13_wifi_boot_ready = 1;
+			}
+			fb_reply(rc ? "FAIL" : "OKAY",
+			    rc ? "MHI transfer preflight refused; inspect log"
+			       : "MHI owner quiesced; stage iOS, never poll Wi-Fi again before cold reset");
 		} else if (starts_with(cmd, "oem log")) {
 			if (busy) {
 				compose_live_log(running_live, running_slide);

@@ -69,6 +69,7 @@ enum {
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* Synaptics S3910 touch screen on SPI (board/synaptics.c) */
+	HAKIOS_HAS_WIFI_WCN7850    = 1u << 24,  /* WCN7850 Wi-Fi over PCIe MHI lease (board/mhi_transport.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */

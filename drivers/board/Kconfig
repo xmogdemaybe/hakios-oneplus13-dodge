@@ -233,6 +233,14 @@ config WIFI_WCN6750
 	  driver (kernel/lx) behind a station boundary, Apple80211's requests answered (board/wifi.c, the board's
 	  "wifi-wcn6750", wifi=1).
 
+config WIFI_WCN7850
+	bool "WCN7850 Wi-Fi over PCIe MHI lease"
+	default y
+	select QCOM_QRTR
+	help
+	  Adopts the WCN7850 PCIe + MHI DMA lease prepared by xnuloader (board/mhi_transport.c, board/mhi.c, the
+	  board's "wifi-wcn7850", wifi=1).
+
 config AUDIO_DSP
 	bool "The audio DSP: sound, the microphones, the battery's details"
 	default y

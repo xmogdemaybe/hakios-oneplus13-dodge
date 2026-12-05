@@ -127,7 +127,7 @@ hakios_drivers_init(void)
 	}
 
 	/* what talks to the other processors */
-	if (CONFIG_WIFI_WCN6750) {
+	if (CONFIG_WIFI_WCN6750 || CONFIG_WIFI_WCN7850) {
 		hakios_wifi_init();  /* boot-arg wifi=1 */
 	}
 	if (CONFIG_AUDIO_DSP) {

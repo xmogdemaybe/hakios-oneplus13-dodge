@@ -178,7 +178,14 @@
 #include "smmu.h"
 #include "cache.h"
 #include "board.h"
+#include "kconfig.h"
 #include "time.h"
+
+#if CONFIG_WIFI_WCN7850
+extern int op13_peach_transport_init(void);
+extern int op13_peach_radio_address(uint8_t address[6]);
+void op13_peach_join_given(void);
+#endif
 
 static LCK_GRP_DECLARE(wifi_lock_group, "hakios-wifi");
 
@@ -3800,6 +3807,11 @@ hakios_wifi_driver_file(const char *name, uint64_t *size)
 bool
 hakios_wifi_radio_address(uint8_t *address)
 {
+#if CONFIG_WIFI_WCN7850
+	if (op13_peach_radio_address(address)) {
+		return true;
+	}
+#endif
 	char text[32] = "";
 	uint8_t bytes[6];
 	unsigned count = 0, digits = 0, value = 0;
@@ -4076,6 +4088,14 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+#if CONFIG_WIFI_WCN7850
+void
+op13_peach_join_given(void)
+{
+	join_given(now_us());
+}
+#endif
+
 /*
  * Called while the system starts, before there is a root file system. With wifi_step=N the start
  * waits until the steps are over (see hakios_adreno_init()); with wifi=1 it does not.
@@ -4095,6 +4115,11 @@ hakios_wifi_init(void)
 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
 		return;
 	}
+#if CONFIG_WIFI_WCN7850
+	if (hakios_board_has(HAKIOS_HAS_WIFI_WCN7850) && op13_peach_transport_init()) {
+		return;
+	}
+#endif
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
 		if (last_step != 0 && PE_parse_boot_argn("wifi_lx", &back, sizeof(back)) && back) {
 			/* a check of what is under the driver: it gets as far as finding no firmware to talk to */

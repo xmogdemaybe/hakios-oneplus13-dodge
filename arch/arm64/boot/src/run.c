@@ -453,6 +453,28 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
 	}
+	if (op13_wifi_boot_ready && op13_wifi_publish_transfer() == 0) {
+		static const char prefix[] = "touch_lease_pa=0x";
+		static const char hex[] = "0123456789abcdef";
+		uint64_t address = op13_wifi_lease_page();
+		int own_wifi = 0;
+
+		for (const char *c = pi.cmdline; *c; c++) {
+			own_wifi |= starts_with(c, "wifi=") && (c == pi.cmdline || c[-1] == ' ');
+		}
+		for (const char *c = prefix; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
+		for (int shift = 60; shift >= 0 && n < BOOT_LINE_LENGTH - 1; shift -= 4) {
+			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
+		}
+		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+		if (!own_wifi) {
+			for (const char *c = "wifi=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+				ba->commandLine[n++] = *c;
+			}
+		}
+	}
 	{
 		const char *c = pi.cmdline;
 
