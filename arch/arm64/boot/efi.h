@@ -26,6 +26,15 @@ typedef struct {
 	uint64_t signature; uint32_t revision; uint32_t header_size; uint32_t crc32; uint32_t reserved;
 } efi_table_header;
 
+typedef struct {
+	int32_t max_mode;
+	int32_t mode;
+	int32_t attribute;
+	int32_t cursor_column;
+	int32_t cursor_row;
+	uint8_t cursor_visible;
+} efi_text_output_mode;
+
 struct efi_text_output;
 typedef struct efi_text_output {
 	void *reset;
@@ -37,7 +46,7 @@ typedef struct efi_text_output {
 	efi_status (EFIAPI *clear_screen)(struct efi_text_output *self);
 	efi_status (EFIAPI *set_cursor_position)(struct efi_text_output *self, uint64_t column, uint64_t row);
 	efi_status (EFIAPI *enable_cursor)(struct efi_text_output *self, uint8_t visible);
-	void *mode;
+	efi_text_output_mode *mode;
 } efi_text_output;
 
 enum { EfiLoaderData = 2, EfiConventionalMemory = 7 };

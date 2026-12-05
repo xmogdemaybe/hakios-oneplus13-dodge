@@ -924,8 +924,8 @@ ramfs_store(struct ramfs_node *node, uint64_t off, const void *src, size_t len, 
 			/* Count every failure without flooding the console under pressure. */
 			uint64_t failures = ++rm->rm_alloc_failures;
 			if ((failures & (failures - 1)) == 0) {
-				printf("ramfs: page allocation failed (%llu total): inode %llu, offset %llu, spare %p, pages %llu/%llu\n",
-				    failures, node->rn_ino, off, *spare, rm->rm_pages, rm->rm_max_pages);
+				printf("ramfs: page allocation failed (%llu total): inode %llu, offset %llu, spare %p, pages %llu/%llu (free=%uMB)\n",
+				    failures, node->rn_ino, off, *spare, rm->rm_pages, rm->rm_max_pages, vm_page_free_count / 64);
 			}
 			return ENOSPC;
 		}

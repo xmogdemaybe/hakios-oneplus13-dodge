@@ -195,15 +195,34 @@ fb_command(char *cmd)
 				resident_rd_size = before;      /* (what was after it is being written over) */
 			}
 			fb_reply_data(total);
-			while (got < total) {
-				uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
-				int64_t r = usb_rx(usb_rx_buf, want);
-				if (r <= 0) {
-					break;
+			{
+				uint64_t t0 = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0);
+				uint64_t last_ui = t0, ui_step = freq / 4;
+				int show_bar = total >= (1ULL << 20) && freq > 0;
+
+				if (show_bar) {
+					console_progress(0, total, 0);
 				}
-				memcpy(dest + got, usb_rx_buf, (size_t)r);
-				got += (uint64_t)r;
-				host_last_cmd = READ_SYSREG(CNTVCT_EL0);        /* (a host sending is a host there: the watchdog is petted) */
+				while (got < total) {
+					uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
+					int64_t r = usb_rx(usb_rx_buf, want);
+					if (r <= 0) {
+						break;
+					}
+					memcpy(dest + got, usb_rx_buf, (size_t)r);
+					got += (uint64_t)r;
+					uint64_t now = READ_SYSREG(CNTVCT_EL0);
+					host_last_cmd = now;        /* (a host sending is a host there: the watchdog is petted) */
+					if (show_bar && now - last_ui >= ui_step) {
+						console_progress(got, total, ((now - t0) * 1000ULL) / freq);
+						last_ui = now;
+					}
+				}
+				if (show_bar) {
+					uint64_t now = READ_SYSREG(CNTVCT_EL0);
+					console_progress(got, total, ((now - t0) * 1000ULL) / freq);
+					console_raw_puts("\n");
+				}
 			}
 			if (!to_ramdisk && (got != total || patch_data != NULL)) {
 				/* the payload's area holds no payload now -- part of one, or the patch's bytes: "oem run" says so */
@@ -355,8 +374,10 @@ fb_command(char *cmd)
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
+			register uint64_t x0 __asm__("x0") = 0x84000009u; /* PSCI_SYSTEM_RESET */
 			fb_reply("OKAY", "");
 			BS->stall(200000);
+			__asm__ volatile ("smc #0" : "+r" (x0) : : "x1", "x2", "x3");
 			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 		} else {
 			fb_reply("FAIL", "unknown command");

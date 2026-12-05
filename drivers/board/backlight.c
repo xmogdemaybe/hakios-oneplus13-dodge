@@ -68,6 +68,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <vm/memory_types.h>
 
 #include "kernel.h"
 #include "backlight_core.h"
@@ -278,6 +279,12 @@ dsi_reachable(bool may_enable)
 	}
 	/* (read through the clock just made sure of: the display clock controller's registers need it) */
 	if (!(rd(dispcc + profile.dispcc_core_gdscr) & GDSC_POWER_ON)) {
+		if (dsi != 0) {
+			uint32_t ver = rd(dsi + DSI_HW_VERSION);
+			if ((ver >> 28) == 2 && (ver & 0xffff0000u) != 0xffff0000u) {
+				return true;
+			}
+		}
 		if (!(found & CBCR_ENABLE)) {
 			wr(gcc + profile.gcc_disp_ahb_cbcr, found);
 		}
@@ -290,11 +297,26 @@ dsi_reachable(bool may_enable)
 		}
 		wr(dispcc + profile.dispcc_ahb_cbcr, clock | CBCR_ENABLE);
 		delay(10000);
-		if (rd(dispcc + profile.dispcc_ahb_cbcr) & CBCR_OFF) {
+		clock = rd(dispcc + profile.dispcc_ahb_cbcr);
+		if ((clock & CBCR_OFF) && !(clock & CBCR_ENABLE)) {
 			return false;
+		}
+		if ((clock & CBCR_OFF) && dsi != 0) {
+			uint32_t ver = rd(dsi + DSI_HW_VERSION);
+			if (ver == 0 || ver == ~0u) {
+				return false;
+			}
 		}
 	}
 	return true;
+}
+
+static vm_offset_t
+bl_io_map(vm_offset_t phys, vm_size_t size)
+{
+	vm_offset_t va = ml_io_map_unmappable(phys, size, VM_WIMG_IO);
+
+	return va != 0 ? va : ml_io_map(phys, size);
 }
 
 static bool
@@ -302,12 +324,17 @@ dcs_start(void)
 {
 	uint32_t version, control;
 
-	gcc = ml_io_map(profile.gcc, 0x80000);
-	dispcc = ml_io_map(profile.dispcc, 0x4000);
-	dsi = ml_io_map(profile.dsi, DSI_SIZE);
+	gcc = bl_io_map(profile.gcc, 0x80000);
+	dispcc = bl_io_map(profile.dispcc, 0x4000);
+	dsi = bl_io_map(profile.dsi, DSI_SIZE);
 	if (!dsi_reachable(mode >= 2)) {
-		say("backlight: dcs: the display block is off or its registers have no clock%s: nothing done\n",
-		    mode >= 2 ? "" : " (backlight=1 turns none on)");
+		say("backlight: dcs: the display block is off or its registers have no clock%s "
+		    "(gcc=%#lx[%#x] gdsc=%#x ahb=%#x dsi=%#lx[%#x]): nothing done\n",
+		    mode >= 2 ? "" : " (backlight=1 turns none on)",
+		    (unsigned long)gcc, gcc ? rd(gcc + profile.gcc_disp_ahb_cbcr) : 0,
+		    dispcc ? rd(dispcc + profile.dispcc_core_gdscr) : 0,
+		    dispcc ? rd(dispcc + profile.dispcc_ahb_cbcr) : 0,
+		    (unsigned long)dsi, dsi ? rd(dsi + DSI_HW_VERSION) : 0);
 		return false;
 	}
 	version = rd(dsi + DSI_HW_VERSION);

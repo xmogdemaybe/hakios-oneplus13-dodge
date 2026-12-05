@@ -39,6 +39,64 @@ static int starts_with(const char *s, const char *prefix);
  */
 static int cores_left_on;
 
+/*
+ * OnePlus 13 (dodge, SM8750): vote disp_cc_mdss_ahb_clk through UEFI's display clock protocol and
+ * mark DSI0 (0x0ae94000) UC | RUNTIME before handing off to XNU so backlight (DCS 0x51) can reach
+ * the controller without touching raw clock registers before the display bus is voted.
+ */
+static void
+dodge_dsi_ahb_vote(void)
+{
+	static const efi_guid clock_guid = { 0x241afae6, 0x885f, 0x4f6c, { 0xa7, 0xea, 0xc2, 0x8e, 0xab, 0x79, 0xc3, 0xe5 } };
+	struct dodge_display_clock {
+		uint64_t revision;
+		efi_status (EFIAPI *get_id)(struct dodge_display_clock *, const char *, uint64_t *);
+		efi_status (EFIAPI *enable)(struct dodge_display_clock *, uint64_t);
+		void *disable, *is_enabled;
+		efi_status (EFIAPI *is_on)(struct dodge_display_clock *, uint64_t, uint8_t *);
+		void *set_frequency;
+		efi_status (EFIAPI *get_frequency)(struct dodge_display_clock *, uint64_t, uint32_t *);
+	} *clk = NULL;
+	efi_status s = BS->locate_protocol(&clock_guid, NULL, (void **)&clk);
+
+	print("dodge-dsi-ahb: clock locate=%x revision=%x\n", s, clk ? clk->revision : 0);
+	if (EFI_ERROR(s) || !clk || clk->revision != 0x1000b || !clk->get_id || !clk->is_on || !clk->enable) {
+		return;
+	}
+	static const char *const clk_names[] = { "disp_cc_mdss_ahb_clk", "gcc_disp_ahb_clk" };
+	for (unsigned i = 0; i < sizeof(clk_names) / sizeof(clk_names[0]); i++) {
+		uint64_t id = 0;
+		uint8_t on = 0;
+		efi_status a = clk->get_id(clk, clk_names[i], &id);
+		efi_status c = !EFI_ERROR(a) ? clk->is_on(clk, id, &on) : a;
+		if (!EFI_ERROR(a) && !EFI_ERROR(c)) {
+			efi_status en = clk->enable(clk, id);
+			BS->stall(10);
+			on = 0;
+			c = clk->is_on(clk, id, &on);
+			print("dodge-dsi-ahb: %s id=%x enable=%x on-status=%x on=%d\n",
+			    clk_names[i], id, en, c, (uint64_t)on);
+		} else {
+			print("dodge-dsi-ahb: %s lookup=%x is_on=%x\n", clk_names[i], a, c);
+		}
+	}
+
+	static const efi_guid cpu_guid = EFI_CPU_ARCH_GUID;
+	struct dodge_cpu_arch {
+		void *slots[7];
+		efi_status (EFIAPI *attrs)(struct dodge_cpu_arch *, uint64_t, uint64_t, uint64_t);
+	} *cpu = NULL;
+	s = BS->locate_protocol(&cpu_guid, NULL, (void **)&cpu);
+	if (!EFI_ERROR(s) && cpu && cpu->attrs) {
+		efi_status s2 = cpu->attrs(cpu, 0x0ae94000UL, 4096, 0x4001UL);
+		print("dodge-dsi-ahb: cpu attrs dsi=%x\n", s2);
+		if (!EFI_ERROR(s2)) {
+			__asm__ volatile ("dsb sy" ::: "memory");
+			print("dodge-dsi-ahb: dsi_ver=%x\n", (uint64_t)*(volatile uint32_t *)0x0ae94000UL);
+		}
+	}
+}
+
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
@@ -695,6 +753,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	ba->deviceTreeLength = dt_len;
 	print("device tree %x len %x, boot_args %x, top %x\n", dt_pa, (uint64_t)dt_len, ba_pa, top);
 	print("cmdline: %s\n", ba->commandLine);
+	if (str_eq(plat->name, "dodge")) {
+		dodge_dsi_ahb_vote();
+	}
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}

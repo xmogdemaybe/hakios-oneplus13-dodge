@@ -1,0 +1,38 @@
+/dts-v1/;
+
+// OnePlus 13 (dodge, PJZ110) — Stage 1 bring-up (gpu=0, DCS 0x51 backlight).
+// Hardware facts from hakios_devices_dodge (device.conf, configs/dodge.config).
+/ {
+	name = "dodge";
+	description = "OnePlus 13 (dodge)";
+	soc = "sm8750";
+
+	// Start minimal; add touch-synaptics, adsp, etc. as each driver is ported.
+	features = "buttons-pmic", "touch-synaptics";
+
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <8>;
+		max = <3515>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	buttons {
+		pon = <0x013>;
+		pon-name = "PM8550 power-on block";
+		volume-up = <0x18d>;
+		volume-up-name = "PM8550VS GPIO6 (buttons_swap=1 on dodge)";
+	};
+
+	uefi {
+		fd-base = <0xA7100000>;
+		fd-size = <0x300000>;
+		header-version = <4>;
+	};
+
+	loader {
+		fb-base = <0xfc800000>;
+	};
+};

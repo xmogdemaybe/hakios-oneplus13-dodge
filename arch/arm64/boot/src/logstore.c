@@ -3,17 +3,11 @@
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
 static efi_block_io *
-find_log_partition(void)
+find_log_partition_named(efi_handle *handles, uint64_t count, const char16 *want, unsigned want_len)
 {
 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
-	static const char16 want[] = LOG_PARTITION;
-	efi_handle *handles;
-	uint64_t count;
 
-	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
-		return NULL;
-	}
 	for (uint64_t i = 0; i < count; i++) {
 		efi_partition_info *info;
 		efi_block_io *bio;
@@ -22,19 +16,38 @@ find_log_partition(void)
 		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2) {
 			continue;
 		}
-		for (unsigned k = 0; k < sizeof(want) / sizeof(want[0]); k++) {
+		for (unsigned k = 0; k < want_len; k++) {
 			if (info->name[k] != want[k]) {
 				match = 0;
 				break;
 			}
 		}
 		if (match && !EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio))) {
-			BS->free_pool(handles);
 			return bio;
 		}
 	}
-	BS->free_pool(handles);
 	return NULL;
+}
+
+static efi_block_io *
+find_log_partition(void)
+{
+	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+	static const char16 want[] = LOG_PARTITION;
+	static const char16 fallback[] = u"rawdump";
+	efi_handle *handles;
+	efi_block_io *bio;
+	uint64_t count;
+
+	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
+		return NULL;
+	}
+	bio = find_log_partition_named(handles, count, want, (unsigned)(sizeof(want) / sizeof(want[0])));
+	if (bio == NULL) {
+		bio = find_log_partition_named(handles, count, fallback, (unsigned)(sizeof(fallback) / sizeof(fallback[0])));
+	}
+	BS->free_pool(handles);
+	return bio;
 }
 
 /*

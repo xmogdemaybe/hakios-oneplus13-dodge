@@ -588,7 +588,7 @@ void
 hakios_buttons_init(void)
 {
 	const struct hakios_board *board = hakios_board();
-	uint32_t enabled = 0, steps = 5;
+	uint32_t enabled = 0, steps = 5, swap = 0;
 	thread_t thread;
 
 	/*
@@ -620,6 +620,16 @@ hakios_buttons_init(void)
 	}
 	if (board->buttons.volume_up_name != NULL) {
 		pin.name = board->buttons.volume_up_name;
+	}
+	if (PE_parse_boot_argn("buttons_swap", &swap, sizeof(swap)) && swap != 0) {
+		/*
+		 * buttons_swap=1: swap volume up and volume down for boards (e.g. OnePlus 13)
+		 * that wire RESIN_N as volume up and the PMIC GPIO as volume down.
+		 */
+		volume_up.record = HAKIOS_BUTTON_VOLUME_DOWN;
+		volume_up.name = "volume down";
+		volume_down.record = HAKIOS_BUTTON_VOLUME_UP;
+		volume_down.name = "volume up";
 	}
 	PE_parse_boot_argn("buttons_steps", &steps, sizeof(steps));
 	if (steps == 0) {

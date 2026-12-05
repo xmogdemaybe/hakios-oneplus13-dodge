@@ -664,8 +664,27 @@ window_server_fixes(void)
 	 * unless that method is where 16.5 has it.
 	 */
 	if (detect == NULL || (uintptr_t)detect != CA_DETECT_DISPLAYS + slide) {
-		say("hakios: -[CAWindowServer _detectDisplays]: found %#lx, not 16.5's; the window server is left alone, "
-		    "and CoreAnimation may take the Metal road\n", detect ? (uintptr_t)detect - slide : 0);
+		id (*mtl_create)(void) = (id (*)(void))dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+		id mtl_dev = mtl_create ? mtl_create() : NULL;
+		say("hakios: -[CAWindowServer _detectDisplays]: found %#lx, not 16.5's (MTLCreateSystemDefaultDevice=%s); "
+		    "the window server is left alone\n", detect ? (uintptr_t)detect - slide : 0,
+		    mtl_dev ? object_getClassName(mtl_dev) : "nil");
+		if (detect != NULL && (uintptr_t)detect == 0x1841a7e18UL + slide) {
+			uint32_t *insn = (uint32_t *)(0x183f0f21cUL + slide);
+			vm_address_t page = (vm_address_t)insn & ~(vm_address_t)(vm_page_size - 1);
+			if (*insn == 0xb4000b28U) {
+				if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+				    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
+					*insn = 0xd503201fU; /* nop: skip push_surface slist->end() assert on 23G90 SW */
+					sys_icache_invalidate(insn, sizeof(*insn));
+					vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+					    VM_PROT_READ | VM_PROT_EXECUTE);
+					say("hakios: 23G90 push_surface assert skipped at 0x183f0f21c\n");
+				} else {
+					say("hakios: 23G90 push_surface page not writable\n");
+				}
+			}
+		}
 		return;
 	}
 	window_server_keeps_opengl_es(method);
@@ -2221,6 +2240,7 @@ opengl_es(void)
  * in the shared cache. Interposed for the life of the process (dyld applies an inserted library's __interpose to every
  * image); counted only with the boot-arg, a load and a branch otherwise.
  */
+#include <libkern/OSCacheControl.h>
 #include <ptrauth.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -3123,7 +3143,9 @@ hakios_init(void)
 		dyld_count_start(arguments);
 		wait_stack_start(arguments);
 		edr_server_start();
+#ifdef HAKIOS_IOS27
 		warmup_off_the_main_thread((uintptr_t)cache, length);
+#endif
 		/*
 		 * No layer detached to the display: the window server hands an app's full-screen Metal layer (Maps' map) to the
 		 * display as a plane of its own under its frame, and this display has no planes -- MiniIOMobileFramebuffer puts
@@ -3131,6 +3153,14 @@ hakios_init(void)
 		 * 18 composited on the GPU, as everything else is). caenv=CA_DISABLE_DETACHED=0 detaches again.
 		 */
 		setenv("CA_DISABLE_DETACHED", "1", 0);
+		/*
+		 * Disable surface reuse / backdrop caching / filter merging by default under software rendering
+		 * to avoid CA::OGL::Context::push_surface (ogl-context.cpp:1186) assertions on reused/cached surfaces;
+		 * overridable via caenv=NAME=0.
+		 */
+		setenv("CA_DISABLE_FLATTEN_SURFACE_REUSE", "1", 0);
+		setenv("CA_DISABLE_BACKDROP_CACHE", "1", 0);
+		setenv("CA_DISABLE_FILTER_MERGING", "1", 0);
 		/*
 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for
 		 * CoreAnimation's own switches (CA_LOG_TRIPLE_BUFFERING=1, CA_FORCE_DOUBLE_BUFFERING=1 ...).

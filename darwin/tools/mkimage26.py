@@ -80,7 +80,11 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
 # Still pruned: Setup (the Setup Assistant must not come up), Bridge (Apple Watch companion), SOSBuddy and
 # Diagnostics (no cellular/field diagnostics), SequoiaTranslator (Translate), ContinuityCaptureShieldUI.
 PRUNED_APPS = ('Setup', 'Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator',
-               'ContinuityCaptureShieldUI')
+               'ContinuityCaptureShieldUI', 'AppleVisionProApp', 'Books', 'Games', 'News', 'Podcasts',
+               'AppleTV', 'Freeform', 'Journal', 'Fitness', 'Tips', 'Magnifier', 'Measure', 'Compass',
+               'Health', 'Home', 'Passbook', 'Stocks', 'Weather', 'Maps', 'Shortcuts', 'VoiceMemos',
+               'MobileMail', 'FindMy', 'FaceTime', 'ActivityMessagesApp', 'AnimojiStickers',
+               'StickersUltra', 'BusinessExtensionsWrapper', 'HashtagImages', 'Jellyfish')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -593,6 +597,10 @@ def main():
         if name.endswith(('.symbols', '.atlas')):
             continue
         os.link(os.path.join(CACHE, name), os.path.join(WORK, CACHE_DIR, name))
+    dyld_link = os.path.join(WORK, 'System/Library/Caches/com.apple.dyld')
+    if not os.path.lexists(dyld_link):
+        os.makedirs(os.path.dirname(dyld_link), exist_ok=True)
+        os.symlink('../../Cryptexes/OS/System/Library/Caches/com.apple.dyld', dyld_link)
     # SAPD_DIR (tools/sapd/build-ios.sh output): the on-phone SAP/Mescal signer (components/apple-id/src/inject_mescal.m POSTs to it at
     # 127.0.0.1:8099). sapd and its 37 MB SAP asset cache are too big for the RAM ramdisk (the loader's
     # kernel+ramdisk download buffer is 62 MB), so they ride here on the darwin flash instead. The system part

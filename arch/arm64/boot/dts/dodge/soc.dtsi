@@ -1,0 +1,58 @@
+/dts-v1/;
+
+// Qualcomm SM8750 (sun) for OnePlus 13 (dodge).
+// Addresses verified from hakios_devices_dodge (soc.args, sun.config, drivers/).
+/ {
+	name = "sm8750";
+	description = "Qualcomm SM8750 (Snapdragon 8 Elite)";
+
+	// Pin controller (TLMM), 0x1000 per GPIO.
+	pins {
+		tlmm = <0x0f100000>;
+	};
+
+	// PMIC arbiter v7 (qcom,spmi-pmic-arb).
+	spmi {
+		core = <0x0c400000>;
+		cnfg = <0x0c42d000>;
+		observer = <0x0c440000>;
+		ee = <0>;
+		channels = <0x0c500000>;
+	};
+
+	// Apps SMMU.
+	smmu {
+		apps = <0x15000000>;
+	};
+
+	// Display clocks and DSI0 controller (verified from hakios_devices_dodge).
+	clocks {
+		gcc = <0x00100000>;
+		gcc-disp-ahb-cbcr = <0x27004>;
+		dispcc = <0x0af00000>;
+		dispcc-mdss-gdscr = <0x1004>;
+		dispcc-mdss-ahb-cbcr = <0x1050>;
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;
+	};
+
+	// What the loader (arch/arm64/boot/) tells the kernel about the machine.
+	// Note: SM8750 has non-uniform MPIDR (0x000..0x500, 0x10000..0x10100) and
+	// 0x40000 GIC redistributor stride per core.
+	platform {
+		io-base = <0x00400000>;
+		io-size = <0x3fc00000>;
+		psci = "smc";
+		gic-dist = <0x16000000>;
+		gic-redist = <0x16080000>;
+		gic-redist-size = <0x200000>;
+		gic-redist-stride = <0x40000>;
+		cores = <8>;
+		core-shift = <8>;
+		// Cores 0-1 (Prime) as P-cores (0), cores 2-5 as E-cores (1), so CPU 0 is always kind 0
+		// and XNU recount_track_cpu_kind never indexes tracks[1] with _recount_cpu_kind_count == 1.
+		small-cores = <0x3c>;
+	};
+};

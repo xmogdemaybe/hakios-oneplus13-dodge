@@ -313,7 +313,10 @@ done
 # (airplayd stays: it died as it started for want of its audio plug-in, AirPlayHalogen.driver, which the system
 # image now has (select-system.py AUDIO); without the job audiomxd looked its service up in a loop, a core and a
 # half of audiomxd and launchd busy for nothing whenever anything looked for AirPlay routes.)
-for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices; do
+for job in com.apple.ScreenTimeAgent com.apple.PerfPowerServices \
+	com.apple.gpsd com.apple.safetyalertsd com.apple.financed com.apple.finhealthd com.apple.passd \
+	com.apple.icloudmailagent com.apple.email.maild \
+	com.apple.spotlightknowledged.updater com.apple.spotlight.IndexAgent com.apple.corespotlightservice; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated
