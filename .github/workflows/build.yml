@@ -1,0 +1,190 @@
+name: build-dodge-ios26
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [common]
+    tags: ['dodge-*']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DODGE_REF_REPO: https://github.com/wuxianlin/hakios_devices_dodge.git
+  DODGE_REF_COMMIT: a13be6f
+  IOS_BUILDID: 23G90
+  IOS_DEVICE: iPhone12,1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout hakios-oneplus13-dodge
+        uses: actions/checkout@v4
+        with:
+          path: hakios-xnu-kernel
+
+      - name: Install packages and free disk space
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl xz-utils make flex bison m4 perl \
+            python3 autoconf automake libtool pkg-config unzip \
+            clang lld llvm uuid-dev zlib1g-dev libssl-dev gawk
+          sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20 || \
+            { curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg; \
+              echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm20.list; \
+              sudo apt-get update -q && sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20; }
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet /usr/local/.ghcup 2>/dev/null || true
+          df -h .
+
+      - name: Install 7zz (APFS) and ipsw (AEA decrypt)
+        run: |
+          curl -fsSL https://github.com/ip7z/7zip/releases/download/26.05/7z2605-linux-x64.tar.xz | tar -xJ -C /tmp
+          sudo install -m 0755 /tmp/7zz /usr/local/bin/7z
+          rm -f /tmp/7zz
+          IPSW_TAR_URL=$(python3 -c "
+          import json, urllib.request
+          rel = json.load(urllib.request.urlopen('https://api.github.com/repos/blacktop/ipsw/releases/latest', timeout=60))
+          asset = next(a for a in rel['assets'] if a['name'].endswith('linux_x86_64.tar.gz'))
+          print(asset['browser_download_url'])
+          ")
+          curl -fsSL "$IPSW_TAR_URL" | tar -xz -C /tmp ipsw
+          sudo install -m 0755 /tmp/ipsw /usr/local/bin/ipsw
+          rm -f /tmp/ipsw
+          7z | head -3
+          ipsw version
+
+      - name: Install theos (ld64) and iPhoneOS16.5.sdk
+        run: |
+          git clone -q --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/toolchain/linux/iphone"
+          curl -fsSL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz \
+            | tar -xJ -C "$HOME/theos/toolchain/linux/iphone" --strip-components=2
+          "$HOME/theos/toolchain/linux/iphone/bin/ld" -v | head -1
+          git clone -q --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
+          git -C /tmp/sdks sparse-checkout set iPhoneOS16.5.sdk
+          mkdir -p "$HOME/sdks"
+          mv /tmp/sdks/iPhoneOS16.5.sdk "$HOME/sdks/"
+          rm -rf /tmp/sdks
+
+      - name: Checkout wuxianlin/hakios_devices_dodge (a13be6f)
+        run: |
+          git clone -q "$DODGE_REF_REPO" hakios_devices_dodge
+          git -C hakios_devices_dodge checkout -q "$DODGE_REF_COMMIT"
+          ls -lh hakios_devices_dodge/fw-wifi/combined.bin
+
+      - name: Assemble XNU tree and deps
+        run: |
+          cd hakios-xnu-kernel
+          export THEOS="$HOME/theos"
+          export DARWIN_SDK="$HOME/sdks/iPhoneOS16.5.sdk"
+          export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
+          export TOOLCHAIN=cctools
+          bash ./kernel/assemble.sh ../xnu-12377-hakios
+          bash ./kernel/deps/stage1.sh
+
+      - name: Restore ath12k cache
+        id: ath12k-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: xnu-12377-hakios-deps/build/ath12k
+          key: ath12k-${{ hashFiles('hakios-xnu-kernel/kernel/ath12k/build.sh') }}-${{ env.DODGE_REF_COMMIT }}
+
+      - name: Build ath12k.o
+        if: steps.ath12k-cache.outputs.cache-hit != 'true'
+        run: |
+          cd hakios-xnu-kernel
+          export THEOS="$HOME/theos"
+          export DARWIN_SDK="$HOME/sdks/iPhoneOS16.5.sdk"
+          export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
+          export TOOLCHAIN=cctools
+          export DODGE_ATH12K="$GITHUB_WORKSPACE/hakios_devices_dodge/wifi/ath12k"
+          bash ./kernel/ath12k/build.sh
+          ls -lh ../xnu-12377-hakios-deps/build/ath12k/out/ath12k.o
+
+      - name: Save ath12k cache
+        if: steps.ath12k-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: xnu-12377-hakios-deps/build/ath12k
+          key: ath12k-${{ hashFiles('hakios-xnu-kernel/kernel/ath12k/build.sh') }}-${{ env.DODGE_REF_COMMIT }}
+
+      - name: Build XNU kernel with ath12k.o
+        run: |
+          cd hakios-xnu-kernel
+          export THEOS="$HOME/theos"
+          export DARWIN_SDK="$HOME/sdks/iPhoneOS16.5.sdk"
+          export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
+          export TOOLCHAIN=cctools
+          make kernel
+          K=../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
+          [ -s "$K" ] || { echo "kernel missing"; exit 1; }
+          N=$(strings -a "$K" | grep -c "ath12k\|OnePlus13 Peach")
+          [ "$N" -ge 100 ] || { echo "ath12k not linked ($N markers)"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$K" "$GITHUB_WORKSPACE/dist/mach.development.bcm2837"
+          rm -rf ../xnu-12377-hakios/BUILD ../xnu-12377-hakios/.git
+          df -h .
+
+      - name: Resolve iOS 26.6.2 (23G90) IPSW URL
+        run: |
+          python3 -c "
+          import json, os, urllib.request
+          dev = os.environ['IOS_DEVICE']
+          bid = os.environ['IOS_BUILDID']
+          d = json.load(urllib.request.urlopen(f'https://api.ipsw.me/v4/device/{dev}?type=ipsw', timeout=120))
+          fw = next(f for f in d['firmwares'] if f['buildid'] == bid)
+          print('IPSW_URL=' + fw['url'])
+          print('IPSW_SHA1=' + fw['sha1sum'])
+          " | tee -a "$GITHUB_ENV"
+          grep -q "^IPSW_URL=https://" "$GITHUB_ENV"
+
+      - name: Download and unpack IPSW (23G90)
+        run: |
+          curl -fsSL --retry 3 -o /tmp/ipsw.zip "$IPSW_URL"
+          echo "$IPSW_SHA1  /tmp/ipsw.zip" | sha1sum -c -
+          cd hakios-xnu-kernel
+          bash ./darwin/tools/unpack.sh /tmp/ipsw.zip "$GITHUB_WORKSPACE/ios26"
+          rm -f /tmp/ipsw.zip
+          df -h .
+
+      - name: Build loader (dodge-boot.img)
+        run: |
+          cd hakios-xnu-kernel
+          make loader
+          python3 ./arch/arm64/boot/mkpayload.py --usb \
+            -o ./build/dodge-usb-payload.bin \
+            loader.efi=./arch/arm64/boot/loader.efi \
+            dtb="$GITHUB_WORKSPACE/ios26/DeviceTree.bin"
+          python3 ./arch/arm64/boot/mkboot.py --board dodge \
+            -p ./build/dodge-usb-payload.bin \
+            -o "$GITHUB_WORKSPACE/dist/dodge-boot.img"
+          ls -lh "$GITHUB_WORKSPACE/dist/dodge-boot.img"
+
+      - name: Build userland (inj26 + root26-darwin.apfs, SHARE=1) and system26-prune.apfs
+        run: |
+          cd hakios-xnu-kernel
+          export IOS="$GITHUB_WORKSPACE/ios26"
+          export THEOS="$HOME/theos"
+          export DARWIN_SDK="$HOME/sdks/iPhoneOS16.5.sdk"
+          export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
+          bash ./darwin/userland/inj26.sh
+          SHARE=1 BOARD=dodge bash ./darwin/userland/root26-darwin.sh
+          LAUNCHDAEMONS="$IOS/jobs26" python3 ./darwin/tools/mkimage26.py --prune "$GITHUB_WORKSPACE/dist/system26-prune.apfs"
+          cp "$IOS/root26-darwin.apfs" "$GITHUB_WORKSPACE/dist/root26-darwin.apfs"
+          cp "$GITHUB_WORKSPACE/hakios_devices_dodge/fw-wifi/combined.bin" "$GITHUB_WORKSPACE/dist/combined.bin"
+          ls -lh "$GITHUB_WORKSPACE/dist/"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dodge-ios26-${{ env.IOS_BUILDID }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
