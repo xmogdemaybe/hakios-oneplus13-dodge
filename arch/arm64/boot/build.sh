@@ -36,9 +36,11 @@ if [ -f identity.h.new ]; then
 	if cmp -s identity.h.new identity.h; then rm identity.h.new; else mv identity.h.new identity.h; fi
 fi
 "$TOP/tools/gen_headers.py" > /dev/null
+GIT_REV=$(git -C "$TOP" rev-parse --short HEAD 2>/dev/null || echo unknown)
 # shellcheck disable=SC2086  # (LOADER_CFLAGS: flags, one a word)
 "$LOADER_CC" --target="$LOADER_TARGET" -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
   -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter -I"$TOP/build/boards" $LOADER_CFLAGS \
+  -DHAKIOS_GIT_REV="\"$GIT_REV\"" \
   ${LOADER_IDENTITY:+-DLOADER_IDENTITY="\"$(realpath "$LOADER_IDENTITY")\""} -c loader.c -o loader.obj
 # /base: UEFI loads an image at its preferred address when that is free. The PE default (0x140000000)
 # is in the middle of the phone's largest block of RAM, which XNU needs in one piece.

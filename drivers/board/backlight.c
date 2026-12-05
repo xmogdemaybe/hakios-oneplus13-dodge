@@ -108,6 +108,20 @@ static bool chosen;
 /* (the display driver asks, from its own thread, while the drivers are started: the second to ask waits for the first's answer) */
 static LCK_GRP_DECLARE(bl_lock_group, "backlight");
 static LCK_MTX_DECLARE(bl_choose_lock, &bl_lock_group);
+static LCK_MTX_DECLARE(bl_dcs_lock, &bl_lock_group);
+static LCK_MTX_DECLARE(disp_clock_lock, &bl_lock_group);
+
+void
+hakios_disp_clock_lock(void)
+{
+	lck_mtx_lock(&disp_clock_lock);
+}
+
+void
+hakios_disp_clock_unlock(void)
+{
+	lck_mtx_unlock(&disp_clock_lock);
+}
 
 static void
 bl_choose(void)
@@ -149,14 +163,13 @@ bl_choose(void)
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {
 		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
 	}
-	if (PE_parse_boot_argn("bl_dsi", &value, sizeof(value))) {
-		profile.dsi = value;
-	}
 	if (PE_parse_boot_argn("bl_min", &value, sizeof(value))) {
 		profile.raw_min = value;
 	}
 	if (PE_parse_boot_argn("bl_max", &value, sizeof(value))) {
-		profile.raw_max = value;
+		if (board == NULL || board->backlight.raw_max == 0 || value <= board->backlight.raw_max) {
+			profile.raw_max = value;
+		}
 	}
 	if (PE_parse_boot_argn("bl_bytes", &value, sizeof(value))) {
 		profile.bytes = (uint8_t)value;
@@ -218,12 +231,13 @@ bl_poke(void)
 #define   DSI_CTRL_VIDEO_MODE           (1u << 1)
 #define   DSI_CTRL_CMD_MODE             (1u << 2)
 #define DSI_STATUS                      0x008
-#define   DSI_STATUS_CMD_MDP_BUSY       (1u << 2)
+#define   DSI_STATUS_BUSY               0x7u
 #define DSI_COMMAND_MODE_DMA_CTRL       0x03c
 #define   DMA_CTRL_EMBEDDED             (1u << 28)
 #define   DMA_CTRL_LOW_POWER            (1u << 26)
 #define   DMA_CTRL_BROADCAST            (3u << 30)
 #define DSI_DMA_CMD_LENGTH              0x04c
+#define DSI_TRIG_CTRL                   0x084
 #define DSI_CMD_MODE_DMA_SW_TRIGGER     0x090
 #define DSI_INT_CTRL                    0x110
 #define   INT_CMD_DMA_DONE              (1u << 0)
@@ -257,58 +271,86 @@ static vm_offset_t dsi, gcc, dispcc;
  * only looks) nothing is written: a clock that is off is an answer, and no register behind it is read.
  * Every command looks again: whoever else might take the clock away.
  */
+static void
+dsi_wr(uint32_t off, uint32_t val)
+{
+	switch (off) {
+	case DSI_CTRL:
+	case DSI_COMMAND_MODE_DMA_CTRL:
+	case DSI_DMA_CMD_LENGTH:
+	case DSI_TRIG_CTRL:
+	case DSI_CMD_MODE_DMA_SW_TRIGGER:
+	case DSI_INT_CTRL:
+	case DSI_TEST_PATTERN_GEN_CTRL:
+	case DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL:
+	case DSI_TPG_DMA_FIFO_RESET:
+		wr(dsi + off, val);
+		break;
+	default:
+		break;
+	}
+}
+
 static bool
 dsi_reachable(bool may_enable)
 {
 	uint32_t clock, found;
+	bool ok = true;
 
 	if (gcc == 0 || dispcc == 0 || dsi == 0) {
 		return false;
 	}
+	hakios_disp_clock_lock();
 	found = rd(gcc + profile.gcc_disp_ahb_cbcr);
 	if (!(found & CBCR_ENABLE)) {
 		if (!may_enable) {
-			return false;
+			ok = false;
+			goto out;
 		}
 		wr(gcc + profile.gcc_disp_ahb_cbcr, found | CBCR_ENABLE);
 		delay(10000);
 		if (!(rd(gcc + profile.gcc_disp_ahb_cbcr) & CBCR_ENABLE)) {
 			wr(gcc + profile.gcc_disp_ahb_cbcr, found);
-			return false;
+			ok = false;
+			goto out;
 		}
 	}
 	/* (read through the clock just made sure of: the display clock controller's registers need it) */
 	if (!(rd(dispcc + profile.dispcc_core_gdscr) & GDSC_POWER_ON)) {
-		if (dsi != 0) {
-			uint32_t ver = rd(dsi + DSI_HW_VERSION);
-			if ((ver >> 28) == 2 && (ver & 0xffff0000u) != 0xffff0000u) {
-				return true;
-			}
+		uint32_t ver = rd(dsi + DSI_HW_VERSION);
+		if ((ver >> 28) == 2 && (ver & 0xffff0000u) != 0xffff0000u) {
+			goto out;
 		}
 		if (!(found & CBCR_ENABLE)) {
 			wr(gcc + profile.gcc_disp_ahb_cbcr, found);
 		}
-		return false;
+		ok = false;
+		goto out;
 	}
 	clock = rd(dispcc + profile.dispcc_ahb_cbcr);
 	if (clock & CBCR_OFF) {
 		if (!may_enable) {
-			return false;
+			ok = false;
+			goto out;
 		}
 		wr(dispcc + profile.dispcc_ahb_cbcr, clock | CBCR_ENABLE);
 		delay(10000);
 		clock = rd(dispcc + profile.dispcc_ahb_cbcr);
 		if ((clock & CBCR_OFF) && !(clock & CBCR_ENABLE)) {
-			return false;
+			ok = false;
+			goto out;
 		}
-		if ((clock & CBCR_OFF) && dsi != 0) {
+		if (clock & CBCR_OFF) {
 			uint32_t ver = rd(dsi + DSI_HW_VERSION);
 			if (ver == 0 || ver == ~0u) {
-				return false;
+				ok = false;
+				goto out;
 			}
 		}
 	}
-	return true;
+out:
+	hakios_disp_clock_unlock();
+	return ok;
 }
 
 static vm_offset_t
@@ -380,101 +422,100 @@ int_wait(uint32_t bit, uint64_t us)
 static void
 int_clear(uint32_t bits)
 {
-	wr(dsi + DSI_INT_CTRL, (rd(dsi + DSI_INT_CTRL) & ~INT_STATUS_BITS) | bits);
+	dsi_wr(DSI_INT_CTRL, (rd(dsi + DSI_INT_CTRL) & ~INT_STATUS_BITS) | bits);
 }
 
-/*
- * The DMA control and command mode as the firmware left them, taken once: a send cut off half way (the other cores stopped
- * at the run's end while this one was in dcs_send()) leaves them changed, and the next send -- the run's end's own -- is not
- * to take that for what was found and put it back so.
- */
-static bool found_known, found_cmd_mode;
-static uint32_t found_dma_control;
-
 static bool
-dcs_send(uint32_t raw)
+dcs_send_locked(uint32_t raw)
 {
-	uint32_t words[4], length = 0, control, dma_control;
+	uint32_t words[4], length = 0, control, dma_control, cmd_len, trig_control, tpg;
 	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
 	bool sent, error;
-	uint64_t began = now_us();
 
-	/* (`broken' is the caller's to look at: the run's end tries once more even so) */
-	if (n == 0 || !dsi_reachable(true)) {
+	if (raw == 0 || raw > profile.raw_max || n == 0 || !dsi_reachable(true)) {
 		return false;
 	}
 	control = rd(dsi + DSI_CTRL);
-	if (!(control & DSI_CTRL_ENABLE)) {
-		say("backlight: dcs: the controller has been switched off: no more commands this run\n");
-		broken = true;
+	tpg = rd(dsi + DSI_TEST_PATTERN_GEN_CTRL);
+	if (!(control & DSI_CTRL_ENABLE) || tpg != 0) {
+		if (!(control & DSI_CTRL_ENABLE)) {
+			say("backlight: dcs: the controller has been switched off: no more commands this run\n");
+			broken = true;
+		}
+		return false;
+	}
+	if (rd(dsi + DSI_INT_CTRL) & INT_ERROR) {
 		return false;
 	}
 	if (profile.video_mode) {
 		/* between two frames: the end of one, then the command in the blanking after it */
 		int_clear(INT_VIDEO_DONE);
-		(void)int_wait(INT_VIDEO_DONE, 40000);
+		if (!int_wait(INT_VIDEO_DONE, 40000)) {
+			return false;
+		}
 	} else {
-		/* not while a frame is on its way to a command-mode panel (about half of every frame) */
-		uint64_t until = now_us() + 20000;
+		unsigned tries;
 
-		while ((rd(dsi + DSI_STATUS) & DSI_STATUS_CMD_MDP_BUSY) && now_us() < until) {
+		for (tries = 0; tries < 200; tries++) {
+			if (!(rd(dsi + DSI_STATUS) & DSI_STATUS_BUSY)) {
+				break;
+			}
 			delay(50);
 		}
+		if (tries == 200) {
+			return false;
+		}
 	}
-	if (!found_known) {
-		found_dma_control = rd(dsi + DSI_COMMAND_MODE_DMA_CTRL);
-		found_cmd_mode = (control & DSI_CTRL_CMD_MODE) != 0;
-		found_known = true;
-	}
-	if (!found_cmd_mode) {
-		wr(dsi + DSI_CTRL, control | DSI_CTRL_CMD_MODE);       /* (Linux's driver does the same for a video panel) */
-	}
-	/*
-	 * The error bit too: it stays set until it is cleared, and one the firmware left (or a command of
-	 * long ago) would otherwise be taken for this command's.
-	 */
-	int_clear(INT_CMD_DMA_DONE | INT_ERROR);
-	/* (an empty FIFO to begin with: a send cut off half way may have left words of its own in it) */
-	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, 0);
-	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
-	delay(1);
-	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
-	/* the command into the FIFO, then the length, embedded mode, high speed, this controller alone, and go */
-	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, TPG_CMD_DMA_FIFO);
-	for (unsigned i = 0; i < n; i++) {
-		wr(dsi + DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
-	}
-	dma_control = found_dma_control;
-	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED);
-	wr(dsi + DSI_DMA_CMD_LENGTH, length);
-	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
-	sent = int_wait(INT_CMD_DMA_DONE, 20000);
-	/* the FIFO emptied and the pattern generator off, as after every command of Linux's */
-	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, 0);
-	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
-	delay(1);
-	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
-	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, dma_control);
-	if (!found_cmd_mode) {
-		wr(dsi + DSI_CTRL, rd(dsi + DSI_CTRL) & ~DSI_CTRL_CMD_MODE);
-	}
+	dma_control = rd(dsi + DSI_COMMAND_MODE_DMA_CTRL);
+	cmd_len = rd(dsi + DSI_DMA_CMD_LENGTH);
+	trig_control = rd(dsi + DSI_TRIG_CTRL);
+
 	int_clear(INT_CMD_DMA_DONE);
+	if (!(control & DSI_CTRL_CMD_MODE)) {
+		dsi_wr(DSI_CTRL, control | DSI_CTRL_CMD_MODE);
+	}
+	dsi_wr(DSI_TRIG_CTRL, (trig_control & ~((7u << 17) | (1u << 16) | 15u)) | 4u);
+	dsi_wr(DSI_TEST_PATTERN_GEN_CTRL, TPG_CMD_DMA_FIFO);
+	for (unsigned i = 0; i < n; i++) {
+		dsi_wr(DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
+	}
+	dsi_wr(DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~DMA_CTRL_BROADCAST) | DMA_CTRL_EMBEDDED);
+	dsi_wr(DSI_DMA_CMD_LENGTH, length);
+	dsi_wr(DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
+	sent = int_wait(INT_CMD_DMA_DONE, 20000);
 	if (!sent) {
-		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
-		broken = broken || ++unsent >= DCS_UNSENT_MAX;
-		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", raw, rd(dsi + DSI_INT_CTRL),
-		    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
+		broken = true;
+		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x): no more commands this run\n",
+		    raw, rd(dsi + DSI_INT_CTRL), rd(dsi + DSI_STATUS));
 		return false;
 	}
+	int_clear(INT_CMD_DMA_DONE);
+	dsi_wr(DSI_TEST_PATTERN_GEN_CTRL, 0);
+	dsi_wr(DSI_TPG_DMA_FIFO_RESET, 1);
+	delay(1);
+	dsi_wr(DSI_TPG_DMA_FIFO_RESET, 0);
+	dsi_wr(DSI_COMMAND_MODE_DMA_CTRL, dma_control);
+	dsi_wr(DSI_DMA_CMD_LENGTH, cmd_len);
+	dsi_wr(DSI_TRIG_CTRL, trig_control);
+	dsi_wr(DSI_CTRL, control);
 	unsent = 0;
-	/* said once, not again for every command after it while the controller keeps saying it */
 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
 	if (error && !error_said) {
 		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
 	}
 	error_said = error;
-	(void)began;
 	return true;
+}
+
+static bool
+dcs_send(uint32_t raw)
+{
+	bool ok;
+
+	lck_mtx_lock(&bl_dcs_lock);
+	ok = dcs_send_locked(raw);
+	lck_mtx_unlock(&bl_dcs_lock);
+	return ok;
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */
@@ -525,13 +566,13 @@ apply_dark(void)
 	shown_level = 0;
 	switch (profile.backend) {
 	case BL_DCS:
-		if (shown_raw == 0) {
+		if (shown_raw == profile.raw_min) {
 			break;
 		}
-		if (broken || !dcs_send(0)) {
+		if (broken || !dcs_send(profile.raw_min)) {
 			return false;
 		}
-		shown_raw = 0;
+		shown_raw = profile.raw_min;
 		break;
 	case BL_SOFT:
 		if (soft_dim != 0) {
@@ -790,7 +831,14 @@ hakios_backlight_quiesce(void)
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}
-	if (dcs_send(profile.raw_restore)) {
-		say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
+	for (unsigned i = 0; i < 200; i++) {
+		if (lck_mtx_try_lock(&bl_dcs_lock)) {
+			if (dcs_send_locked(profile.raw_restore)) {
+				say("backlight: at the run's end: the panel back at %u\n", profile.raw_restore);
+			}
+			lck_mtx_unlock(&bl_dcs_lock);
+			return;
+		}
+		delay(100);
 	}
 }

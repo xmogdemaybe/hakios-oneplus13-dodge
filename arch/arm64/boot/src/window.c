@@ -128,16 +128,22 @@ choose_window(const struct payload_info *pi)
 	 */
 	if (low_dma == 0) {
 		uint64_t at = 0xFFFFFFFFULL;
-		if (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {
+		uint64_t pages = (LOW_DMA_SIZE + 0x3fffULL) >> 12;
+		if (EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, pages, &at))) {
 			at = 0;
+		}
+		if (at != 0) {
+			at = (at + 0x3fffULL) & ~0x3fffULL;
 		}
 		if (at != 0 && at < pay_hi && at + LOW_DMA_SIZE > pay_lo) {
 			/* (over the payload, which UEFI may count as free: the devices would write into the next run's) */
-			BS->free_pages(at, LOW_DMA_SIZE >> 12);
+			BS->free_pages(at & ~0xfffULL, pages);
 			at = pay_lo - 1;
-			if (pay_lo <= LOW_DMA_SIZE ||
-			    EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, LOW_DMA_SIZE >> 12, &at))) {
+			if (pay_lo <= LOW_DMA_SIZE + 0x3fffULL ||
+			    EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, pages, &at))) {
 				at = 0;
+			} else {
+				at = (at + 0x3fffULL) & ~0x3fffULL;
 			}
 		}
 		low_dma = at;

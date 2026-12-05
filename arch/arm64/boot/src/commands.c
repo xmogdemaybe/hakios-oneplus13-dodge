@@ -115,6 +115,7 @@ fb_command(char *cmd)
 				uint64_t n = resident_rd_size - at < RAMDISK_CRC_CHUNK ? resident_rd_size - at : RAMDISK_CRC_CHUNK;
 				uint32_t c = 0xffffffffu;
 
+				wdt_pet();
 				for (uint64_t i = 0; i < n; i++) {
 					c = table[(c ^ base[at + i]) & 0xff] ^ (c >> 8);
 				}
@@ -158,7 +159,8 @@ fb_command(char *cmd)
 			 */
 			download_ramdisk_append = starts_with(cmd, "oem ramdisk append");
 			if (!download_ramdisk_append) {
-				parse_payload(&pi, 0);
+				memset(&pi, 0, sizeof(pi));
+				(void)parse_payload(&pi, 0);
 				log_len = 0;
 			}
 			if ((!download_ramdisk_append && !choose_window(&pi)) || win_size <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE) {
@@ -298,10 +300,7 @@ fb_command(char *cmd)
 			staged_data = (const char *)(uintptr_t)shown;
 			staged_len = stride * height;
 			/* what the kernel drew went to memory, past our cache: drop the lines we still hold of it */
-			for (uint64_t at = shown & ~63ULL; at < shown + staged_len; at += 64) {
-				__asm__ volatile ("dc civac, %0" : : "r" (at) : "memory");
-			}
-			__asm__ volatile ("dsb sy" : : : "memory");
+			flush_dcache(shown, shown + staged_len);
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem recording")) {
 			/* stage what the kernel's display driver recorded (boot-arg rec_secs) */
@@ -417,7 +416,11 @@ usb_poll_command(void)
 	if (data.transfer.status != UsbDeviceTransferStatusCompleteOK || data.transfer.bytes_completed == 0) {
 		return;
 	}
-	n = data.transfer.bytes_completed < sizeof(cmd) - 1 ? data.transfer.bytes_completed : sizeof(cmd) - 1;
+	if (data.transfer.bytes_completed >= sizeof(cmd)) {
+		fb_reply("FAIL", "command too long");
+		return;
+	}
+	n = data.transfer.bytes_completed;
 	memcpy(cmd, usb_rx_buf, (size_t)n);
 	cmd[n] = 0;
 	fb_command(cmd);
@@ -439,8 +442,9 @@ usb_command_loop(void)
 		if (n <= 0) {
 			continue;
 		}
-		if (n > (int64_t)sizeof(cmd) - 1) {
-			n = sizeof(cmd) - 1;
+		if (n >= (int64_t)sizeof(cmd)) {
+			fb_reply("FAIL", "command too long");
+			continue;
 		}
 		memcpy(cmd, usb_rx_buf, (size_t)n);
 		cmd[n] = 0;

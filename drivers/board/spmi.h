@@ -100,6 +100,11 @@ struct hakios_spmi {
 	uint32_t        version;
 	uint32_t        channels;       /* how many to look through: the bus's own, counted from 0 */
 	uint32_t        first;          /* version 7: the arbiter's number of the bus's channel 0; 0 otherwise */
+	struct {
+		uint32_t channel;
+		vm_offset_t va;
+	} write_cache[8];
+	uint32_t        write_cached;
 };
 
 /* an arbiter mapped as version 7's (no table of channels apart, and the version says so) */
@@ -128,7 +133,6 @@ hakios_spmi_map_v7(struct hakios_spmi *arb, const struct hakios_board *board)
 		return false;
 	}
 	arb->first = before;
-	arb->core = ml_io_map(board->spmi.core, ARB_V7_CORE_SIZE);      /* (with its table of channels, further in) */
 	arb->cnfg = ml_io_map(board->spmi.cnfg, 4 * arb->channels);
 	arb->observer = ml_io_map(board->spmi.observer + ARB_V7_OBSERVER_SIZE * arb->system, ARB_V7_OBSERVER_SIZE);
 	return arb->core != 0 && arb->cnfg != 0 && arb->observer != 0;
@@ -149,11 +153,12 @@ hakios_spmi_map(struct hakios_spmi *arb)
 	arb->channels = 0;
 	arb->map = 0;
 	arb->first = 0;
+	arb->write_cached = 0;
 	if (board == NULL || board->spmi.core == 0 || board->spmi.cnfg == 0 || board->spmi.observer == 0) {
 		return false;
 	}
 	arb->system = board->spmi.ee;
-	arb->core = ml_io_map(board->spmi.core, ARB_CORE_SIZE);
+	arb->core = ml_io_map(board->spmi.core, board->spmi.channel_map != 0 ? ARB_CORE_SIZE : ARB_V7_CORE_SIZE);
 	if (board->spmi.channel_map != 0) {
 		arb->version = rd(arb->core + ARB_VERSION);
 		arb->channels = rd(arb->core + ARB_FEATURES) & 0x1fff;
@@ -214,20 +219,32 @@ hakios_spmi_observer(const struct hakios_spmi *arb, uint32_t n)
 /* map channel n's registers for writing (of the arbiter hakios_spmi_map() took); 0 for a board whose SoC
  * file does not say where they are */
 static inline vm_offset_t
-hakios_spmi_map_write(const struct hakios_spmi *arb, uint32_t n)
+hakios_spmi_map_write(struct hakios_spmi *arb, uint32_t n)
 {
 	const struct hakios_board *board = hakios_board();
+	vm_offset_t va;
 
 	if (board == NULL || board->spmi.channels == 0) {
 		return 0;
 	}
+	for (uint32_t i = 0; i < arb->write_cached && i < 8; i++) {
+		if (arb->write_cache[i].channel == n) {
+			return arb->write_cache[i].va;
+		}
+	}
 	if (board->spmi.channel_map != 0) {
-		return ml_io_map(board->spmi.channels + ARB_V8_WRITE_CHANNEL * n, ARB_V8_WRITE_CHANNEL);
+		va = ml_io_map(board->spmi.channels + ARB_V8_WRITE_CHANNEL * n, ARB_V8_WRITE_CHANNEL);
+	} else if (hakios_spmi_is_v7(arb)) {
+		va = ml_io_map(board->spmi.channels + ARB_V7_WRITE_CHANNEL * (arb->first + n), ARB_V7_WRITE_CHANNEL);
+	} else {
+		va = ml_io_map(board->spmi.channels + ARB_WRITE_CHANNEL * n, ARB_WRITE_SIZE);
 	}
-	if (hakios_spmi_is_v7(arb)) {
-		return ml_io_map(board->spmi.channels + ARB_V7_WRITE_CHANNEL * (arb->first + n), ARB_V7_WRITE_CHANNEL);
+	if (va != 0 && arb->write_cached < 8) {
+		arb->write_cache[arb->write_cached].channel = n;
+		arb->write_cache[arb->write_cached].va = va;
+		arb->write_cached++;
 	}
-	return ml_io_map(board->spmi.channels + ARB_WRITE_CHANNEL * n, ARB_WRITE_SIZE);
+	return va;
 }
 
 /* what a transfer's status says went wrong, or NULL */

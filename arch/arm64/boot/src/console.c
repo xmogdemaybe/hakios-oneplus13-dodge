@@ -137,7 +137,11 @@ console_banner(void)
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
 	console_pad(box_pad);
 	console_raw_puts("+------------------------------------------------------+\n");
+#ifdef HAKIOS_GIT_REV
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
+	console_pad(box_pad);
+	console_raw_puts("  build: " HAKIOS_GIT_REV "\n");
+#endif
 }
 
 static void
@@ -186,10 +190,18 @@ static void
 put_char(char c)
 {
 	static int line_start = 1;
+	static int log_truncated = 0;
 	char16 w[3] = { 0, 0, 0 };
 
 	if (log_len < sizeof(log_buf) - 1) {
 		log_buf[log_len++] = c;
+	} else if (!log_truncated) {
+		static const char marker[] = "\n[log truncated]\n";
+		size_t mlen = sizeof(marker) - 1;
+		if (sizeof(log_buf) - 1 >= mlen) {
+			memcpy(log_buf + sizeof(log_buf) - 1 - mlen, marker, mlen);
+		}
+		log_truncated = 1;
 	}
 	if (ST->con_out != NULL && !screen_quiet) {
 		if (c == '\n') {
@@ -202,7 +214,7 @@ put_char(char c)
 				console_pad(pad);
 				line_start = 0;
 			}
-			w[0] = (char16)c;
+			w[0] = (char16)(uint8_t)c;
 			ST->con_out->output_string(ST->con_out, w);
 		}
 	}
