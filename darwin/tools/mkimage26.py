@@ -84,7 +84,12 @@ PRUNED_APPS = ('Setup', 'Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService
                'AppleTV', 'Freeform', 'Journal', 'Fitness', 'Tips', 'Magnifier', 'Measure', 'Compass',
                'Health', 'Home', 'Passbook', 'Stocks', 'Weather', 'Maps', 'Shortcuts', 'VoiceMemos',
                'MobileMail', 'FindMy', 'FaceTime', 'ActivityMessagesApp', 'AnimojiStickers',
-               'StickersUltra', 'BusinessExtensionsWrapper', 'HashtagImages', 'Jellyfish')
+               'StickersUltra', 'BusinessExtensionsWrapper', 'HashtagImages', 'Jellyfish',
+               'Music', 'MobileNotes', 'iCloud+', 'GameCenterWidgets', 'Preview', 'AppStore',
+               'HeadphoneProxService', 'Reminders', 'Camera', 'Siri', 'ClarityCamera',
+               'MusicRecognition', 'Climate', 'ClarityPhotos', 'CheckerBoard', 'ShazamEventsApp',
+               'MobileStore', 'CarPlaySettings', 'AdaptiveMusicApp', 'Feedback Assistant iOS',
+               'FTMInternal', 'Sidecar')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -94,11 +99,43 @@ PRUNED_APPS = ('Setup', 'Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService
 PRUNED_PATHS = ('System/Library/CoreServices/RawCamera.bundle/RawSFD/',
                 'System/Library/CoreServices/RawCameraSupport.bundle/PlugIns.assets',
                 'System/Library/Isp/', 'System/Library/DriverExtensions/',
-                'System/Library/Messages/iMessageBalloons/ASMessagesProvider.bundle/')
+                'System/Library/Messages/iMessageBalloons/ASMessagesProvider.bundle/',
+                'System/Library/ExtensionKit/Extensions/MusicEngagementExtension.appex/',
+                'System/Library/ExtensionKit/Extensions/ProductPageExtension.appex/',
+                'System/Library/ExtensionKit/Extensions/SubscribePageExtension.appex/',
+                'System/Library/ExtensionKit/Extensions/ChallengesMessageExtension.appex/',
+                'System/Library/GeoServicesData/',
+                'Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection/',
+                'Library/Wallpaper/Collections/Clownfish~iphone.wallpaperCollection/')
 PRUNED_METALLIB_DIRS = ('System/Library/CoreImage/PortraitFilters.cifilter/',)
+PRUNED_MEDIA_DIRS = ('System/Library/CoreServices/BluetoothUIService.app/',
+                     'System/Library/CoreServices/VoiceOverTouch.app/',
+                     'System/Library/PreferenceBundles/AccessibilitySettings.bundle/')
 PRUNED_FRAMEWORK_RESOURCES = ('System/Library/PrivateFrameworks/iWorkImport.framework/',
                               'System/Library/PrivateFrameworks/IntelligenceFlowPlannerSupport.framework/',
-                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/')
+                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/',
+                              'System/Library/Frameworks/FinanceKit.framework/',
+                              'System/Library/Frameworks/Vision.framework/',
+                              'System/Library/Frameworks/PencilKit.framework/',
+                              'System/Library/Frameworks/PHASE.framework/',
+                              'System/Library/PrivateFrameworks/WeatherUI.framework/',
+                              'System/Library/PrivateFrameworks/AvatarKit.framework/',
+                              'System/Library/PrivateFrameworks/PassKitUI.framework/',
+                              'System/Library/PrivateFrameworks/CoreBluetoothUI.framework/',
+                              'System/Library/PrivateFrameworks/AppleCVA.framework/',
+                              'System/Library/PrivateFrameworks/FRC.framework/',
+                              'System/Library/PrivateFrameworks/TextRecognition.framework/',
+                              'System/Library/PrivateFrameworks/BridgePreferences.framework/',
+                              'System/Library/PrivateFrameworks/VisualLookUp.framework/',
+                              'System/Library/PrivateFrameworks/CoreSceneUnderstanding.framework/',
+                              'System/Library/PrivateFrameworks/DigitalTouchShared.framework/',
+                              'System/Library/PrivateFrameworks/HeadphoneAssets.framework/',
+                              'System/Library/PrivateFrameworks/VoiceTriggerUI.framework/',
+                              'System/Library/PrivateFrameworks/SiriSetup.framework/',
+                              'System/Library/PrivateFrameworks/DeepVideoProcessingCore.framework/',
+                              'System/Library/PrivateFrameworks/CoreIDVUI.framework/',
+                              'System/Library/PrivateFrameworks/Portrait.framework/',
+                              'System/Library/PrivateFrameworks/CoreMLOdie.framework/')
 EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # What select-system.py (16.5's rules: framework resources up to SMALL) leaves out and Darwin 27 cannot
 # do without: linkd dies at its start without the App Intents schema database ("AppIntentSchemas/
@@ -167,6 +204,8 @@ def pruned(rel):
     if rel.startswith(PRUNED_PATHS):
         return True
     if rel.startswith(PRUNED_METALLIB_DIRS) and rel.endswith('.metallib'):
+        return True
+    if rel.startswith(PRUNED_MEDIA_DIRS) and rel.lower().endswith(('.mov', '.mp4')):
         return True
     if rel.startswith(PRUNED_FRAMEWORK_RESOURCES) and not rel.endswith('/Info.plist'):
         return True
