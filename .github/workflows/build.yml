@@ -222,6 +222,7 @@ jobs:
           export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
           bash ./darwin/userland/inj26.sh
           SHARE=1 BOARD=dodge bash ./darwin/userland/root26-darwin.sh
+          mkdir -p "$IOS/dyld-strip"
           ./arch/arm64/tools/pacstrip cache "$IOS/dyld-strip" "$IOS"/dyld/dyld_shared_cache_arm64e{,.[0-9]*}
           python3 ./darwin/tools/fips26.py "$IOS/dyld-strip"
           LAUNCHDAEMONS="$IOS/jobs26" python3 ./darwin/tools/mkimage26.py --prune "$GITHUB_WORKSPACE/dist/system26-prune.apfs"
