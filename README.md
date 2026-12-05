@@ -1,86 +1,206 @@
-# HakiOS kernel
+# HakiOS — OnePlus 13 (`dodge`, SM8750) / iOS 26.6.2 (`23G90`)
 
-Apple's XNU kernel (`xnu-12377.121.6`, the kernel of Darwin 26 and 27) with what it takes to start Darwin on
-Qualcomm phones and in QEMU: our loader, our drivers, and stand-ins for Apple's closed parts.
+Форк [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) (`upstream`) для запуска **iOS 26.6.2 (`23G90`)** на **OnePlus 13 (`dodge`, Snapdragon 8 Elite / SM8750)** поверх **XNU `xnu-12377.121.6`**.
 
-Nothing of Apple's is in this repository: no firmware, no IPSW, no system images, no screenshots. They are made
-on your machine from files you have.
+> [!IMPORTANT]
+> В репозитории **нет** проприетарных файлов Apple, прошивок Android, образов IPSW, Wi-Fi паролей или SSH-ключей. Всё собирается локально из ваших файлов и хранится в `.gitignore` или вне репозитория.
+> Запуск выполняется **в RAM (`fastboot boot`)** — без записи на UFS-накопитель телефона.
 
-## Where things are
+---
 
-| Directory | What |
+## 1. Статус портирования (проверено на реальном устройстве)
+
+### Что уже работает
+
+| Компонент | Статус | Детали / реализация |
+| --- | --- | --- |
+| **CPU (8 ядер)** | Работает | Все 8 ядер SM8750 онлайн (`0 100 200 300 400 500 10000 10100`), GICv3 redistributor stride `0x40000` |
+| **RAM** | Работает | Потолок `MAX_MEM_SIZE = 0x1F0000000` (~`7935 MiB` в XNU без `ARM_LARGE_MEMORY`) |
+| **Дисплей и подсветка** | Работает | `1440×3168` (`fb_base = 0xfc800000`), софт-рендер (`gpu=0`), аппаратная подсветка DCS `0x51` (`8..3515`) + ползунок в Настройках/Пункте управления (`inject_brightness.c`) |
+| **Тачскрин** | Работает | Synaptics S3910 (SPI SE4 CS 0), `0` битых отчётов (`bad=0`) |
+| **Кнопки** | Работает | SPMI v7 (`channel 581` PON, `channel 610` GPIO6, `buttons_swap=1`), `0` ошибок при одновременной работе с тачем |
+| **iOS 26 UI (`SpringBoard` / `backboardd`)** | Работает | `system26-prune.apfs` (`3.05 GiB`), патчи `inject*.c` под `23G90`, `0` крашей `backboardd`, Safari открывается и работает |
+| **Wi-Fi (`WCN7850` / `peach_v2`)** | Работает | `ath12k.o` + `mhi` lease handoff; автоматический bring-up в `oem run` за ~`0.16 с` (`wififw`), iOS 26 `908`-байтный `ASSOCIATE`, прерывание скана при Join, автоподключение через `fw/network`, DHCP (`en0`), проверен трафик в Safari (`2.4 ГГц`) |
+| **SSH и SCP по Wi-Fi** | Работает | `dropbear` + `mksh` (`/hakios/bin/sh`) + `scp`, авторизация только по Ed25519-ключам |
+| **Возврат / ребут** | Работает | `loader_return_after` возвращает управление в `xnuloader` с дампом лога (`oem logdump`); `fastboot reboot` (`PSCI_SYSTEM_RESET`) перезагружает в Android |
+
+### Что осталось портировать
+
+#### А. Есть готовый референс (iOS 16.5) в `hakios_devices_dodge` — нужно адаптировать под XNU-12377 и iOS 26
+| Компонент | Что нужно сделать |
 | --- | --- |
-| `arch/arm64/` | The machine: `boot/` (the loader and the UEFI port), `boot/dts/` (the boards), `kernel/`, `include/`, `configs/` (defconfigs), `tools/` |
-| `drivers/` | The drivers (`board/`) and the IOKit stand-ins (`iokit/`) |
-| `include/` | The headers the drivers share with user space |
-| `fs/` | Our APFS, read and written, and the file system in memory |
-| `crypto/`, `security/` | The kernel's cryptography provider; the AMFI stand-in |
-| `init/`, `lib/` | The first programs Darwin runs, and their small C library |
-| `components/` | What makes a part of Darwin work: Metal, Apple ID, the keystore, camera, sound, brightness, wallpaper, status bar, tweaks |
-| `kernel/` | Apple's release, the patches to it, and the tools that assemble, check and build the kernel |
-| `darwin/` | Darwin 26/27 user space: the image and library builders |
-| `tools/`, `workbench/` | The tools; the tests that need no phone |
-| `scripts/` | What you run by hand: set a machine up (`setup-ubuntu.sh`), release the sources (`release.sh`) |
-| `samples/` | Starting points to copy: a phone's own repository, a defconfig of your own |
-| `MAINTAINERS` | Each part of the project: its files, its tests, its documents (`scripts/tests-for.py FILE` says what to run) |
-| `Documentation/` | Everything else ([layout.md](Documentation/layout.md) has the whole map) |
+| **Battery / ADSP** | Перенести `hakios.battery_adsp.c` / `battery_dsp.c` и транспорт ADSP (`fw-audio/adsp.*`) — следующий этап |
+| **GPU Adreno 830** | Перенести `hakios.adreno8*.c`, `fw-gpu/` и `HakiosMetal` / Mesa — уберёт тормоза софт-рендера (`~0.3 GiB` в системном образе) |
+| **Bluetooth** | Перенести `hakios.bt_*.c` и `fw-bt/hmtnv20.*` |
+| **Видеодекодер Iris VPU** | Перенести `hakios.iris*.c` и `fw-video/vpu35_4v.mbn` |
+| **Алерт-слайдер** | Перенести `hakios.slider*.c` |
 
-## Where it is
-
-Said plainly, each with where it is recorded; "seen on a phone", "runs in QEMU" and "passes the host tests" are three
-different statements.
-
-| What | State |
+#### Б. Готового под `dodge` (SM8750) нет — придётся поднимать с нуля / по Android DT
+| Компонент | Сложность / детали |
 | --- | --- |
-| Darwin 27.2 (24B119, the iPhone12,1's files) | The home screen on a Snapdragon 780G phone, from RAM, drawn in software (`gpu=0`); in QEMU the lock screen. [darwin26-boot.md](Documentation/darwin26-boot.md) |
-| Darwin 26.6.2 (23G90) | The home screen on the same phone, first on 31 October 2026. Same document. |
-| Each driver | What it has been seen to do, and how tied it is to one phone: [drivers.md](Documentation/drivers.md); what a phone can turn on next: `tools/boards.py status NAME`. |
-| New, not yet seen on a phone | Bluetooth for Darwin (`bt=2`: the controller's firmware, bluetoothd's service, channel and control), the kernel's own UFS driver in `phone_perf`, one image for a phone ([images.md](Documentation/images.md)). Held by the host tests and, where it can be, by QEMU. |
-| Not there | What Darwin draws with the GPU -- applications' icons, Liquid Glass -- while the GPU is off ([metal-glass.md](Documentation/metal-glass.md)). |
+| **Сотовая связь (модем LTE/5G, звонки, SMS, SIM)** | Самая сложная задача: нет `MPSS`/`IPA`/QMI-слоя под SM8750 и связки с `CommCenter` |
+| **Камеры (сенсоры / ISP / CAMSS / CCI)** | В референсе есть только видеокодек `iris`, драйверов камер под SM8750 нет |
+| **Звук (динамики / микрофоны / `AW88230`)** | В референсе есть только граф `hakios.apm.graph.c`, без полного вывода на усилители |
+| **Глубокий сон (Deep Sleep), `cpufreq`, `thermal`** | Не портированы на SM8750; управление питанием с Gunyah/RPMh требует отладки с нуля |
+| **Датчики (`SSC`: гироскоп, акселерометр, свет/приближение)** | База `ssc.c`/`imu.c` есть для других плат, под SM8750 не адаптирована |
+| **Хаптик (`PMIH010x`), фонарик (`torch`), GNSS** | Нет готового порта под `dodge` |
+| **UFS R/W и хранение `/private/var` / DSU на флешке** | Сейчас `/private/var` живёт в RAM-диске (под активным Safari переполняется `knowledgeC.db`, нужно расширить `var_apfs` или перенести образ на UFS) |
+| **5 ГГц Wi-Fi / доп. CLI-утилиты / USB-C (ADB/PD/DP)** | `5 GHz` сейчас слышит `0` сетей при скане (используется `2.4 GHz`); в SSH только `mksh` + `ps` (без `busybox`/`toybox`); USB в XNU не работает |
 
-A day with a phone, the runs in order and what each must say: [Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
+---
 
-## How do I build it
+## 2. Структура папок
 
-1. The kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools). It makes the tree beside the repository
-   and builds `BUILD/obj/mach.development.bcm2837` in it. `build.config.arm64` says what kind of kernel.
-2. The loader: `arch/arm64/boot/build.sh`.
-3. Darwin's images: `darwin/userland/root26-darwin.sh` after `darwin/userland/inj26.sh` (`build.config.darwin27`).
+### Репозиторий `hakios-xnu-kernel`
+| Путь | Назначение |
+| --- | --- |
+| `arch/arm64/boot/` | UEFI-загрузчик `xnuloader` (`loader.c`, `src/run.c`, `src/commands.c`, `src/op13_wifi/`, `mkpayload.py`, `mkboot.py`) и DTS плат (`boot/dts/dodge/{board.dts,soc.dtsi}`) |
+| `drivers/board/` | Драйверы периферии (`wifi.c`, `mhi*.c`, `lx.c`, `sta.c`, `apple80211.c`, `synaptics.c`, `buttons.c`, `backlight.c`, `spmi.h` и др.) |
+| `include/board/` | Общие заголовки между ядром, драйверами и `ath12k.o` |
+| `kernel/` | Скрипты сборки ядра (`build.sh`, `assemble.sh`, патчи XNU) и `kernel/ath12k/build.sh` (сборка `ath12k.o` из `hakios_devices_dodge`) |
+| `components/` | Юзерленд-инжекты под iOS (`brightness/`, `statusbar/`, `tweaks/`, `metal/`, `store/` и т.д.) |
+| `darwin/` | Сборка рамдиска и системного образа iOS 26/27 (`userland/inj26.sh`, `userland/root26-darwin.sh`, `userland/ssh.sh`, `userland/rc.jobs.ssh`, `tools/mkimage26.py`) |
+| `firmware/` | Локальные приватные файлы устройства (`firmware/dodge/fw/network` — в `.gitignore`) |
+| `fs/`, `crypto/`, `security/`, `init/`, `lib/` | APFS/ramfs, криптография/AMFI-заглушки, `init`/`stage0` |
 
-What each needs: [Documentation/building.md](Documentation/building.md).
+### Ожидаемая структура рабочего каталога (`$WORKDIR`)
+```text
+$WORKDIR/
+├── hakios-oneplus13-dodge/     # Этот репозиторий (ветка common)
+├── hakios_devices_dodge/       # wuxianlin/hakios_devices_dodge (билд #149, коммит a13be6f; содержит fw-wifi/combined.bin и wifi/ath12k)
+├── ios26/                      # Распакованный IPSW 23G90 (DeviceTree.bin, root26-darwin.apfs, system26-prune.apfs)
+├── ssh/                        # Ваши локальные SSH-ключи (вне git)
+├── logs/                       # Логи xnuloader с телефона
+├── theos/                      # Toolchain с ld64 для arm64e (см. Documentation/building.md)
+└── sdks/iPhoneOS16.5.sdk/      # iOS SDK для линковки ядра и userland
+```
 
-## How do I run it
+---
 
-* In QEMU: `make qemu` (the kernel booted as a phone boots it, its shell and its tests), or
-  `tools/qemu-kernel.sh [--defconfig NAME] KERNEL`.
-* On a phone: `./bench enter`, `./bench ramdisk IMAGE`, then `BENCH_DEFCONFIG=NAME ./bench run`, NAME going
-  `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf` on a phone's first day.
-  `tools/defconfig.py --list` names the defconfigs.
+## 3. Гайд по сборке и запуску с нуля
 
-The Redwood device package and its U-Boot/Mu-Silicium port are kept in the separate `poco-x5-pro-device` and
-`poco-x5-pro-uefi` repositories beside this checkout; the kernel stays device-generic.
+> [!NOTE]
+> Сборка рассчитана на **Ubuntu 24.04 / Debian** (или macOS — см. [Documentation/building.md](Documentation/building.md)). На immutable-системах (SteamOS, Fedora Silverblue и т.п.) выполняйте все команды сборки внутри Ubuntu 24.04 контейнера (`distrobox` / Docker).
 
-A new phone: [Documentation/porting.md](Documentation/porting.md). A phone kept in a repository of its own
-(its `board.dts` at the top) is built with `make phone FROM=URL`.
+### Шаг 0. Подготовка окружения
+1. **Клонируйте репозитории в общий каталог (например, `~/ios`):**
+   ```bash
+   export WORKDIR=~/ios
+   mkdir -p "$WORKDIR"/{logs,ssh,ios26}
+   cd "$WORKDIR"
+   git clone git@github.com:xmogdemaybe/hakios-oneplus13-dodge.git
+   git clone https://github.com/wuxianlin/hakios_devices_dodge.git
+   git -C hakios_devices_dodge checkout a13be6f   # билд #149; внутри уже есть fw-wifi/combined.bin и wifi/ath12k
+   ```
+2. **Установите зависимости (Ubuntu 24.04 / Debian):**
+   ```bash
+   cd "$WORKDIR/hakios-oneplus13-dodge"
+   bash scripts/setup-ubuntu.sh kernel loader phone
+   sudo apt-get install -y uuid-dev zlib1g-dev libssl-dev
+   ```
+3. **Подготовьте `theos` (с `ld64`), `iPhoneOS16.5.sdk` и распакуйте IPSW iOS 26.6.2 (`23G90`)** по инструкции в [Documentation/building.md](Documentation/building.md) и `darwin/tools/unpack.sh` в `$WORKDIR/ios26`.
+4. **Экспортируйте переменные для текущей сессии:**
+   ```bash
+   export REPO="$WORKDIR/hakios-oneplus13-dodge"
+   export DODGE_REF="$WORKDIR/hakios_devices_dodge"
+   export IOS="$WORKDIR/ios26"
+   export THEOS="$WORKDIR/theos"
+   export DARWIN_SDK="$WORKDIR/sdks/iPhoneOS16.5.sdk"
+   export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
+   export TOOLCHAIN=cctools
+   export FB="$(command -v fastboot)"   # или путь к свежему Android platform-tools/fastboot
+   ```
 
-## How do I submit changes
+### Шаг 1. Загрузчик (`dodge-boot.img`)
+```bash
+cd "$REPO"
+make loader
+python3 "$REPO/arch/arm64/boot/mkpayload.py" --usb \
+  -o "$REPO/build/dodge-usb-payload.bin" \
+  loader.efi="$REPO/arch/arm64/boot/loader.efi" \
+  dtb="$IOS/DeviceTree.bin"
+python3 "$REPO/arch/arm64/boot/mkboot.py" --board dodge \
+  -p "$REPO/build/dodge-usb-payload.bin" \
+  -o "$REPO/build/dodge-boot.img"
+```
 
-1. BEST: change the file where it is kept (`drivers/board/thermal.c`, not a copy in an assembled tree), or work in
-   the tree and take it back with `kernel/export.sh`.
-2. LESS GOOD: a patch made elsewhere: apply it to an assembled tree, then `kernel/export.sh`
-   (`kernel/import-patch.sh` does both).
+### Шаг 2. Драйвер `ath12k.o` и ядро XNU
+```bash
+cd "$REPO"
+DODGE_ATH12K="$DODGE_REF/wifi/ath12k" bash ./kernel/ath12k/build.sh
+make kernel
+```
+*(Итоговое ядро соберётся в `../xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837` рядом с `$REPO`.)*
 
-Requirements:
+### Шаг 3. Автоподключение Wi-Fi + SSH + рамдиск (`root26-darwin.apfs`)
+1. **(Опционально) Локальный файл автоподключения Wi-Fi (`fw/network`, в `.gitignore`):**
+   ```bash
+   mkdir -p "$REPO/firmware/dodge/fw"
+   printf '%s\n%s\n' 'ИМЯ_СЕТИ' 'ПАРОЛЬ' > "$REPO/firmware/dodge/fw/network"
+   chmod 600 "$REPO/firmware/dodge/fw/network"
+   ```
+2. **Локальные SSH-ключи (один раз, вне git):**
+   ```bash
+   chmod 700 "$WORKDIR/ssh"
+   ssh-keygen -t ed25519 -N "" -f "$WORKDIR/ssh/ssh_host_ed25519_key" -C "dodge-ios26-host"
+   ssh-keygen -t ed25519 -N "" -f "$WORKDIR/ssh/id_phone" -C "host-to-dodge"
+   cp "$WORKDIR/ssh/id_phone.pub" "$WORKDIR/ssh/authorized_keys"
+   chmod 600 "$WORKDIR/ssh/ssh_host_ed25519_key" "$WORKDIR/ssh/id_phone" "$WORKDIR/ssh/authorized_keys"
+   ```
+3. **Сборка инжектов, SSH (`dropbear` + `mksh` + `scp`) и `root26-darwin.apfs`:**
+   ```bash
+   cd "$REPO"
+   bash ./darwin/userland/inj26.sh
+   SSH_KEYS="$WORKDIR/ssh" bash ./darwin/userland/ssh.sh
+   BOARD=dodge RC_JOBS=darwin/userland/rc.jobs.ssh bash ./darwin/userland/root26-darwin.sh
+   ```
 
-* `make check` passes, and so do `kernel/verify.sh` and `kernel/syntax-check.sh` for a change to the kernel.
-* One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`, `Metal:`, `arch/arm64/boot:`),
-  and the body says why.
-* A driver starts only on the boards whose file lists its feature, and does nothing without its boot argument.
-* Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
+### Шаг 4. Системный образ (`system26-prune.apfs`)
+```bash
+cd "$REPO"
+LAUNCHDAEMONS="$IOS/jobs26" python3 ./darwin/tools/mkimage26.py --prune "$IOS/system26-prune.apfs"
+```
 
-More: [CONTRIBUTING.md](CONTRIBUTING.md).
+### Шаг 5. Упаковка `payload.bin` и запуск на телефоне
+```bash
+export KERNEL_BIN="$WORKDIR/xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
 
-## Licence
+python3 "$REPO/arch/arm64/boot/mkpayload.py" \
+  -o /tmp/payload.bin \
+  kernel="$KERNEL_BIN" \
+  ramdisk="$IOS/root26-darwin.apfs" \
+  wififw="$DODGE_REF/fw-wifi/combined.bin" \
+  --cmdline "rd=md0 hv_wdt_pet=1 loader_return_after=300 epoch=$(date +%s) cpus=8 gpu=0 touchscreen=1 buttons=1 buttons_swap=1 haptic=0 cpufreq=0 wifi=1 adsp=0 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2 -v"
 
-Our work is MIT (`LICENSES/preferred/MIT`); what extends Apple's kernel and what came from HakiOS is APSL 2.0
-(`LICENSES/other/APSL-2.0`). [NOTICE.md](NOTICE.md) has the list.
+# 1. В стоковом bootloader (fastboot):
+$FB boot "$REPO/build/dodge-boot.img"
+
+# 2. После появления xnuloader (oem run сам поднимет WCN7850 за ~0.16 с):
+$FB oem ramdisk
+$FB stage "$IOS/system26-prune.apfs"
+$FB stage /tmp/payload.bin
+$FB oem run
+```
+
+Подключение по SSH (IP смотреть в **Настройки → Wi-Fi → (i)**):
+```bash
+ssh -i "$WORKDIR/ssh/id_phone" root@IP_ТЕЛЕФОНА
+scp -O -i "$WORKDIR/ssh/id_phone" /локальный/файл root@IP_ТЕЛЕФОНА:/var/tmp/
+```
+
+Снятие лога после возврата в `xnuloader`:
+```bash
+$FB oem logdump
+$FB get_staged "$WORKDIR/logs/ios26_run.log"
+$FB reboot
+```
+
+---
+
+## 4. Теги и заметки
+- `dodge-ios26-23G90-stage1-8core` (`ca8fa8a4`) — Stage 1 (8 ядер, дисплей/подсветка, тач, кнопки, `SpringBoard`).
+- `dodge-ios26-23G90-stage2-wifi-ssh` (`475f93b4`) — Stage 2 + 3 (Wi-Fi `WCN7850`/`ath12k` + авто-bringup + SSH).
+- Подробности оригинального проекта HakiOS см. в [Documentation/](Documentation/) и [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Лицензия
+Исходный код HakiOS — MIT (`LICENSES/preferred/MIT`); компоненты XNU / Apple и расширения ядра — APSL 2.0 (`LICENSES/other/APSL-2.0`), см. [NOTICE.md](NOTICE.md).
