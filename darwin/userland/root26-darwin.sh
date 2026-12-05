@@ -16,6 +16,8 @@ set -eo pipefail
 RN=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # shellcheck source=env.sh
 source "$RN/userland/env.sh"
+: "${IOS:?IOS must be set}"
+: "${OBJ:?OBJ must be set}"
 sed_inplace() {
 	if [ "$(uname -s)" = Darwin ]; then sed -i '' "$@"; else sed -i "$@"; fi
 }
@@ -177,8 +179,9 @@ else
 fi
 zone=$(timedatectl show -p Timezone --value 2> /dev/null || readlink /etc/localtime 2> /dev/null | sed 's#.*/zoneinfo/##' || true)
 zone=${zone:-UTC}
-sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \
-	-e "s|^l\t/var/db/timezone/zoneinfo/[^\t]*\t/private/var/db/timezone/localtime\$|l\t/var/db/timezone/zoneinfo/$zone\t/private/var/db/timezone/localtime|" "$T/etc/var.skel"
+TAB=$(printf '\t')
+sed_inplace -e "s|^l${TAB}/usr/share/zoneinfo${TAB}/private/var/db/timezone/zoneinfo\$|l${TAB}/usr/share/zoneinfo.default${TAB}/private/var/db/timezone/zoneinfo|" \
+	-e "s|^l${TAB}/var/db/timezone/zoneinfo/[^${TAB}]*${TAB}/private/var/db/timezone/localtime\$|l${TAB}/var/db/timezone/zoneinfo/$zone${TAB}/private/var/db/timezone/localtime|" "$T/etc/var.skel"
 # ... and our files there (US/var): those under mobile/ are the user mobile's. The setup assistant is marked
 # done the way iOS 26's SetupAssistant and SpringBoard read it (with iOS 16.5's file unlocking started
 # Setup.app, whose screen the software renderer cannot draw)
@@ -284,11 +287,19 @@ for d, _, names in os.walk(sys.argv[1]):
         if len(h) == 4 and struct.unpack('<I', h)[0] == 0xfeedfacf:
             print(p)
 PY
-	"$LDID" -e "$f" > "$ENT" 2>/dev/null || : > "$ENT"
+	if ! "$LDID" -e "$f" > "$ENT" 2>"$ENT.err"; then
+		if grep -q "require a signed binary" "$ENT.err"; then
+			: > "$ENT"
+		else
+			cat "$ENT.err" >&2
+			echo "root26-darwin.sh: ldid -e failed on $f" >&2
+			exit 1
+		fi
+	fi
 	if [ -s "$ENT" ]; then "$LDID" -Cadhoc -S"$ENT" "$f"; else "$LDID" -Cadhoc -S "$f"; fi
 	echo "  signed ad hoc: ${f#$T/}"
 done
-rm -f "$ENT"
+rm -f "$ENT" "$ENT.err"
 # The audio server (audiomxd, Darwin 26's) with its output device above: volume, the slider in Control Center and the
 # sound of a timer depend on it. bluetoothd stays enabled: without it audiomxd asks for com.apple.bluetooth.xpc
 # thousands of times a second.
@@ -542,8 +553,6 @@ for line in conf.read_text().splitlines():
         words = [word for word in words if word != '@apps'] + sorted(names)
     lines.append(' '.join(words))
 text = '\n'.join(lines) + '\n'
-if len(text.encode()) >= 4096:
-    raise SystemExit('inject.conf exceeds kern.exec_inject capacity')
 conf.write_text(text)
 PY
 # SETTINGS_NUDE=1: Preferences gets none of our injected libraries, to tell a white Settings screen that is
@@ -559,6 +568,10 @@ printf 'd\t755\t501\t501\t/private/var/mobile/Library/CoreDuet\nd\t755\t501\t501
 # boot-arg exec_env=NAME,...:OS_ACTIVITY_DT_MODE=1 their os_log as well)
 if [ -n "${CONSOLE_LOG:-}" ]; then
 	echo "/hakios/lib/libhakios-console.dylib $CONSOLE_LOG" >> $T/etc/inject.conf
+fi
+if [ "$(wc -c < "$T/etc/inject.conf")" -ge 4096 ]; then
+	echo "root26-darwin.sh: inject.conf exceeds kern.exec_inject capacity (4096)" >&2
+	exit 1
 fi
 # PRIVATE_LOG=1: os_log's private arguments shown (com.apple.system.logging's Enable-Private-Data): what "<private>" hides,
 # for a diagnostic image only
@@ -618,8 +631,9 @@ secrets=
 [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ] && secrets="$secrets /etc/ssh/dropbear_ed25519_host_key (a private key)"
 (
 	if [ -n "$secrets" ]; then umask 077; fi
-	python3 "$IOS_REPO/tools/apfs/mkapfs.py" -z "${PLAIN[@]}" -o "$IOS/root26-darwin.apfs" hakios="$T" | tail -1
+	python3 "$IOS_REPO/tools/apfs/mkapfs.py" -z "${PLAIN[@]}" -o "$IOS/root26-darwin.apfs.tmp" hakios="$T" | tail -1
 )
+mv -f "$IOS/root26-darwin.apfs.tmp" "$IOS/root26-darwin.apfs"
 if [ -n "$secrets" ]; then
 	chmod 600 "$IOS/root26-darwin.apfs"
 	echo "root26-darwin.sh: this image carries:$secrets"
@@ -635,7 +649,8 @@ F=$IOS/flashboot-tree
 rm -rf "$F"
 mkdir -p "$F/sbin" "$F/hakios" "$F/dev" "$F/flash"
 cp "$OBJ/stage0" "$F/sbin/launchd"
-python3 "$IOS_REPO/tools/apfs/mkapfs.py" -o "$IOS/flashboot.apfs" Boot="$F" | tail -1
+python3 "$IOS_REPO/tools/apfs/mkapfs.py" -o "$IOS/flashboot.apfs.tmp" Boot="$F" | tail -1
+mv -f "$IOS/flashboot.apfs.tmp" "$IOS/flashboot.apfs"
 # (said again last: the warning above scrolls by in the middle of the build, and an image without the GPU's firmware
 # boots to the software renderer, a run's worth of measurements of nothing)
 if [ ${#PLAIN[@]} = 0 ]; then
