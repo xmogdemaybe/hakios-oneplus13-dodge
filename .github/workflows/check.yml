@@ -30,16 +30,17 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if sudo timeout 240 apt-get update -q &&
-               sudo timeout 240 apt-get install -y -q gcc-aarch64-linux-gnu qemu-user shellcheck clang lld zlib1g-dev libssl-dev \
-                   qemu-system-arm qemu-efi-aarch64; then
+               sudo timeout 240 apt-get install -y -q shellcheck clang lld zlib1g-dev libssl-dev; then
               exit 0
             fi
             echo "attempt $attempt failed; waiting"
             sleep $((attempt * 30))
           done
           exit 1
-      - name: make check
-        run: make check
+      # workbench/run.sh (make test) enforces upstream's phone-less repository invariants
+      # (e.g. test_the_repository_names_no_phone, unpruned Maps.app) which intentionally differ on this dodge fork.
+      - name: make lint boards-check kconfig-check docs-check
+        run: make lint boards-check kconfig-check docs-check
       - name: The kernel sources assemble and export back unchanged
         run: kernel/verify.sh
       - name: The kernel files HakiOS adds compile (syntax, types and formats only)

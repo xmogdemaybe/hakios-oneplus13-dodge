@@ -34,8 +34,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends \
             build-essential git curl xz-utils make flex bison m4 perl \
-            python3 autoconf automake libtool pkg-config unzip \
-            clang lld llvm uuid-dev zlib1g-dev libssl-dev gawk
+            python3 python3-pip python3-venv autoconf automake libtool pkg-config unzip \
+            clang lld llvm nasm zip uuid-dev zlib1g-dev libssl-dev libncurses-dev gawk
           sudo apt-get install -y --no-install-recommends clang-20 lld-20 llvm-20 || \
             { curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg; \
               echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm20.list; \
@@ -51,12 +51,13 @@ jobs:
           IPSW_TAR_URL=$(python3 -c "
           import json, urllib.request
           rel = json.load(urllib.request.urlopen('https://api.github.com/repos/blacktop/ipsw/releases/latest', timeout=60))
-          asset = next(a for a in rel['assets'] if a['name'].endswith('linux_x86_64.tar.gz'))
+          asset = next(a for a in rel['assets'] if a['name'].startswith('ipsw_') and a['name'].endswith('_linux_x86_64.tar.gz'))
           print(asset['browser_download_url'])
           ")
           mkdir -p /tmp/ipsw-unpack
           curl -fsSL "$IPSW_TAR_URL" | tar -xz -C /tmp/ipsw-unpack
           IPSW_BIN=$(find /tmp/ipsw-unpack -type f -name ipsw | head -1)
+          [ -n "$IPSW_BIN" ] || { echo "ipsw binary not found in archive"; ls -laR /tmp/ipsw-unpack; exit 1; }
           [ -x "$IPSW_BIN" ] || chmod +x "$IPSW_BIN"
           sudo install -m 0755 "$IPSW_BIN" /usr/local/bin/ipsw
           rm -rf /tmp/ipsw-unpack
@@ -82,6 +83,44 @@ jobs:
           git -C hakios_devices_dodge checkout -q "$DODGE_REF_COMMIT"
           ls -lh hakios_devices_dodge/fw-wifi/combined.bin
 
+      - name: Restore UEFI tree cache
+        id: uefi-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: Mu-Silicium
+          key: uefi-dodge-${{ env.DODGE_REF_COMMIT }}
+
+      - name: Build UEFI (Mu-Silicium + BootShim)
+        run: |
+          hakios_devices_dodge/uefi/apply.sh "$GITHUB_WORKSPACE"
+          python3 -m venv venv
+          venv/bin/pip -q install -r Mu-Silicium/pip-requirements.txt
+          D=Mu-Silicium/Mu_Basecore/BaseTools/Bin/mu_nasm_extdep
+          mkdir -p "$D/Linux-x-64" && echo 'version: 20016.1.1' > "$D/extdep_state.yaml"
+          ln -sf /usr/bin/nasm "$D/Linux-x-64/nasm"
+          ln -sf /usr/bin/ndisasm "$D/Linux-x-64/ndisasm"
+          ( cd Mu-Silicium && ../venv/bin/python3 build_uefi.py -d dodge -r RELEASE )
+          rm -f Mu-Silicium/BootShim/BootShim.elf Mu-Silicium/BootShim/BootShim.bin
+          make -C Mu-Silicium/BootShim REQUIRES_KERNEL_HEADER=1 FD_BASE=0xA7100000 FD_SIZE=0x300000 \
+            CFLAGS="--target=aarch64-linux-gnu -DPAYLOAD_BASE=0xF0000000"
+          mkdir -p hakios-xnu-kernel/firmware/dodge/uefi
+          cp Mu-Silicium/Build/dodgePkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd hakios-xnu-kernel/firmware/dodge/uefi/SILICIUM_UEFI.fd
+          cp Mu-Silicium/BootShim/BootShim.bin hakios-xnu-kernel/firmware/dodge/uefi/BootShim.bin
+          cp Mu-Silicium/Resources/DTBs/dodge.dtb hakios-xnu-kernel/firmware/dodge/uefi/device-tree.dtb
+          ls -lh hakios-xnu-kernel/firmware/dodge/uefi/
+
+      - name: Save UEFI tree cache
+        if: steps.uefi-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Mu-Silicium
+          key: uefi-dodge-${{ env.DODGE_REF_COMMIT }}
+
+      - name: Free UEFI build tree
+        run: |
+          rm -rf Mu-Silicium venv
+          df -h .
+
       - name: Assemble XNU tree and deps
         run: |
           cd hakios-xnu-kernel
@@ -90,7 +129,9 @@ jobs:
           export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
           export TOOLCHAIN=cctools
           bash ./kernel/assemble.sh ../xnu-12377-hakios
-          bash ./kernel/deps/stage1.sh
+          bash ./kernel/deps/stage1.sh ../xnu-12377-hakios-deps/stage1
+          mkdir -p ../xnu-12377-hakios-deps/host/bin
+          ln -sfn "$HOME/theos/toolchain/linux/iphone/bin/ld" ../xnu-12377-hakios-deps/host/bin/ld64
 
       - name: Restore ath12k cache
         id: ath12k-cache
@@ -160,7 +201,9 @@ jobs:
       - name: Build loader (dodge-boot.img)
         run: |
           cd hakios-xnu-kernel
+          export IOS="$GITHUB_WORKSPACE/ios26"
           make loader
+          ! grep -q -- '--placeholder' ./arch/arm64/boot/identity.h || { echo "loader built with placeholder identity"; exit 1; }
           python3 ./arch/arm64/boot/mkpayload.py --usb \
             -o ./build/dodge-usb-payload.bin \
             loader.efi=./arch/arm64/boot/loader.efi \

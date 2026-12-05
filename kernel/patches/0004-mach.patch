@@ -331,6 +331,42 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
  
  	exception_info_t info = {
  		/*
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -186,7 +186,9 @@ host_processors(host_priv_t host_priv, processor_array_t * out_array, mach_msg_t
+ 
+ 	for (unsigned int i = 0; i < count; i++) {
+ 		processor_t processor = processor_array[i];
+-		assert(processor != PROCESSOR_NULL);
++		if (processor == PROCESSOR_NULL) {
++			continue;
++		}
+ 
+ 		/* do the conversion that Mig should handle */
+ 		ports[i].port = convert_processor_to_port(processor);
+@@ -537,7 +539,9 @@ host_statistics(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_ty
+ 
+ 		for (unsigned int i = 0; i < pcount; i++) {
+ 			processor_t processor = processor_array[i];
+-			assert(processor != PROCESSOR_NULL);
++			if (processor == PROCESSOR_NULL) {
++				continue;
++			}
+ 			processor_cpu_load_info(processor, cpu_load_info->cpu_ticks);
+ 		}
+ 
+@@ -1306,7 +1310,9 @@ host_processor_info(host_t host,
+ 
+ 	for (unsigned int i = 0; i < pcount; i++) {
+ 		processor_t processor = processor_array[i];
+-		assert(processor != PROCESSOR_NULL);
++		if (processor == PROCESSOR_NULL) {
++			continue;
++		}
+ 
+ 		unsigned int tcount = icount;
+ 
 diff --git a/osfmk/kern/sched.h b/osfmk/kern/sched.h
 --- a/osfmk/kern/sched.h
 +++ b/osfmk/kern/sched.h
@@ -588,40 +624,3 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
-diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
-index 891abed..4551140 100644
---- a/osfmk/kern/host.c
-+++ b/osfmk/kern/host.c
-@@ -186,7 +186,9 @@ host_processors(host_priv_t host_priv, processor_array_t * out_array, mach_msg_t
- 
- 	for (unsigned int i = 0; i < count; i++) {
- 		processor_t processor = processor_array[i];
--		assert(processor != PROCESSOR_NULL);
-+		if (processor == PROCESSOR_NULL) {
-+			continue;
-+		}
- 
- 		/* do the conversion that Mig should handle */
- 		ports[i].port = convert_processor_to_port(processor);
-@@ -537,7 +539,9 @@ host_statistics(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_ty
- 
- 		for (unsigned int i = 0; i < pcount; i++) {
- 			processor_t processor = processor_array[i];
--			assert(processor != PROCESSOR_NULL);
-+			if (processor == PROCESSOR_NULL) {
-+				continue;
-+			}
- 			processor_cpu_load_info(processor, cpu_load_info->cpu_ticks);
- 		}
- 
-@@ -1306,7 +1310,9 @@ host_processor_info(host_t host,
- 
- 	for (unsigned int i = 0; i < pcount; i++) {
- 		processor_t processor = processor_array[i];
--		assert(processor != PROCESSOR_NULL);
-+		if (processor == PROCESSOR_NULL) {
-+			continue;
-+		}
- 
- 		unsigned int tcount = icount;
- 

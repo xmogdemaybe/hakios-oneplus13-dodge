@@ -59,7 +59,7 @@
 | `include/board/` | Общие заголовки между ядром, драйверами и `ath12k.o` |
 | `kernel/` | Скрипты сборки ядра (`build.sh`, `assemble.sh`, патчи XNU) и `kernel/ath12k/build.sh` (сборка `ath12k.o` из `hakios_devices_dodge`) |
 | `components/` | Юзерленд-инжекты под iOS (`brightness/`, `statusbar/`, `tweaks/`, `metal/`, `store/` и т.д.) |
-| `darwin/` | Сборка рамдиска и системного образа iOS 26/27 (`userland/inj26.sh`, `userland/root26-darwin.sh`, `userland/ssh.sh`, `userland/rc.jobs.ssh`, `tools/mkimage26.py`) |
+| `darwin/` | Сборка рамдиска и системного образа iOS 26/27 (`darwin/userland/inj26.sh`, `darwin/userland/root26-darwin.sh`, `darwin/userland/ssh.sh`, `darwin/userland/rc.jobs.ssh`, `darwin/tools/mkimage26.py`) |
 | `firmware/` | Локальные приватные файлы устройства (`firmware/dodge/fw/network` — в `.gitignore`) |
 | `fs/`, `crypto/`, `security/`, `init/`, `lib/` | APFS/ramfs, криптография/AMFI-заглушки, `init`/`stage0` |
 

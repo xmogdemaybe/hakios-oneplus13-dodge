@@ -3,7 +3,7 @@
 # and what it does not ignore, so that a file not yet added is looked at before it is; a release's list):
 #   - every shell script parses (bash -n), every Python script parses and passes pyflakes' checks (ruff or pyflakes),
 #     and so does the Python in the shell scripts' quoted here-documents (tools/heredoc-python.py)
-#   - every shell script of the repository passes shellcheck (kernel/lx/build.sh apart)
+#   - every shell script of the repository passes shellcheck (kernel/lx/build.sh and kernel/ath12k/build.sh apart)
 #   - every link and every repository path in the documentation points at something (tools/check-links.py)
 #   - components pins what the fetching scripts pin (tools/components.py)
 #   - nothing that must not be published is there (tools/check-publishable.sh)
@@ -27,11 +27,11 @@ done < <(tools/files.py --others '*.py')
 
 if command -v shellcheck > /dev/null; then
 	# every shell script of the repository: *.sh, and the files whose first line names sh or bash (bench, the
-	# compiler and linker wrappers); not kernel/lx/build.sh, whose flags carry their quotes into the compiler's
-	# words on purpose (-DKBUILD_MODNAME=\"ath11k\")
+	# compiler and linker wrappers); not kernel/lx/build.sh nor kernel/ath12k/build.sh, whose flags carry their quotes
+	# into the compiler's words on purpose (-DKBUILD_MODNAME=\"ath11k\" / \"ath12k\")
 	scripts=()
 	while IFS= read -r f; do
-		case $f in kernel/lx/build.sh) continue ;; esac
+		case $f in kernel/lx/build.sh | kernel/ath12k/build.sh) continue ;; esac
 		case $f in
 		*.sh) scripts+=("$f") ;;
 		*) [ -f "$f" ] && head -1 "$f" | grep -qE '^#!(/bin/(ba)?sh|/usr/bin/env (ba)?sh)' && scripts+=("$f") ;;
