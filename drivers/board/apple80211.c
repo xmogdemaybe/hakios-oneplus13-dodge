@@ -174,6 +174,18 @@ struct apple80211_assoc {
 	uint8_t rest[0x250 - 0x88];
 };
 
+/* ASSOCIATE (20) on iOS 26 (908 bytes): mode/auth_lower/auth_upper widened to uint32_t (+4 byte shift from 0x0c) */
+struct apple80211_assoc_v26 {
+	uint32_t version;
+	uint32_t mode, auth_lower, auth_upper;
+	uint32_t ssid_length;
+	uint8_t ssid[32];
+	uint8_t bssid[6], unused_1[2];
+	uint32_t key_version, key_length, key_cipher;
+	uint16_t key_flags, key_index;
+	uint8_t key[64];
+};
+
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
 
@@ -227,6 +239,9 @@ struct apple80211_link_changed {
 
 _Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
     "the association request as Darwin 16.5 has it");
+_Static_assert(offsetof(struct apple80211_assoc_v26, key_version) == 0x3c &&
+    offsetof(struct apple80211_assoc_v26, key) == 0x4c,
+    "the association request as Darwin 26 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as Darwin 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as Darwin 16.5 has it");
@@ -680,52 +695,98 @@ out:
 static int
 set_join(const struct apple80211req *request, char *said, size_t said_size)
 {
-	struct apple80211_assoc *asked;
+	struct apple80211_assoc *asked = NULL;
+	struct apple80211_assoc_v26 *asked26 = NULL;
 	struct hakios_sta_join *what;
+	uint32_t version = 0, mode = 0, auth_lower = 0, auth_upper = 0;
+	uint32_t ssid_length = 0, key_version = 0, key_length = 0, key_cipher = 0;
+	const uint8_t *ssid_ptr = NULL, *bssid_ptr = NULL, *key_ptr = NULL;
 	int error = 0, refused;
 
 	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
 		return EINVAL;
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
-		goto out;
+	if (what == NULL) {
+		return ENOMEM;
+	}
+	if (request->req_len >= 900) {
+		asked26 = kalloc_data(sizeof(*asked26), Z_WAITOK | Z_ZERO);
+		if (asked26 == NULL) {
+			error = ENOMEM;
+			goto out;
+		}
+		if ((error = copyin(request->req_data, asked26, sizeof(*asked26))) != 0) {
+			goto out;
+		}
+		version = asked26->version;
+		mode = asked26->mode;
+		auth_lower = asked26->auth_lower;
+		auth_upper = asked26->auth_upper;
+		ssid_length = asked26->ssid_length;
+		ssid_ptr = asked26->ssid;
+		bssid_ptr = asked26->bssid;
+		key_version = asked26->key_version;
+		key_length = asked26->key_length;
+		key_cipher = asked26->key_cipher;
+		key_ptr = asked26->key;
+	} else {
+		asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+		if (asked == NULL) {
+			error = ENOMEM;
+			goto out;
+		}
+		if ((error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
+			goto out;
+		}
+		version = asked->version;
+		mode = asked->mode;
+		auth_lower = asked->auth_lower;
+		auth_upper = asked->auth_upper;
+		ssid_length = asked->ssid_length;
+		ssid_ptr = asked->ssid;
+		bssid_ptr = asked->bssid;
+		key_version = asked->key_version;
+		key_length = asked->key_length;
+		key_cipher = asked->key_cipher;
+		key_ptr = asked->key;
 	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
 	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
-	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
+	    ssid_length, bssid_ptr[0] | bssid_ptr[1] | bssid_ptr[2] | bssid_ptr[3] | bssid_ptr[4] |
+	    bssid_ptr[5] ? "a given" : "any", auth_lower, auth_upper, key_length, key_cipher);
+	hakios_say("apple80211: join req len=%u ver=%u mode=%#x auth=%#x/%#x ssid_len=%u key_ver=%u key_len=%u key_cipher=%u\n",
+	    request->req_len, version, mode, auth_lower, auth_upper,
+	    ssid_length, key_version, key_length, key_cipher);
 	/*
 	 * Refused here, with the reason said, rather than handed to the station as WPA2 with a passphrase: it would scan, find
 	 * the network cannot be joined that way and give back only "failed", after leaving the network joined before.
 	 */
-	if ((refused = auth_refused(asked->auth_upper)) >= 0) {
+	if ((refused = auth_refused(auth_upper)) >= 0) {
 		hakios_say("apple80211: A JOIN OF %s IS REFUSED (authentication %#x): %s; the station joins WPA2 networks with a "
-		    "passphrase\n", auth_unbuilt[refused].name, asked->auth_upper, auth_unbuilt[refused].why);
+		    "passphrase\n", auth_unbuilt[refused].name, auth_upper, auth_unbuilt[refused].why);
 		error = EINVAL;
 		goto out;
 	}
-	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
+	if (ssid_length == 0 || ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
 	}
-	what->ssid_length = (uint8_t)asked->ssid_length;
-	memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
-	if (asked->key_length == 0) {
+	what->ssid_length = (uint8_t)ssid_length;
+	memcpy(what->ssid, ssid_ptr, ssid_length);
+	memcpy(what->bssid, bssid_ptr, sizeof(what->bssid));
+	if (key_length == 0) {
 		what->security = HAKIOS_STA_OPEN;
-	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
+	} else if (key_cipher == CIPHER_PASSPHRASE && key_length >= 8 && key_length <= 63) {
 		what->security = HAKIOS_STA_WPA2_PSK;
-		what->passphrase_length = (uint8_t)asked->key_length;
-		memcpy(what->passphrase, asked->key, asked->key_length);
-	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
+		what->passphrase_length = (uint8_t)key_length;
+		memcpy(what->passphrase, key_ptr, key_length);
+	} else if (key_cipher == CIPHER_PMK && key_length == sizeof(what->pmk)) {
 		what->security = HAKIOS_STA_WPA2_PSK;
-		memcpy(what->pmk, asked->key, sizeof(what->pmk));
+		memcpy(what->pmk, key_ptr, sizeof(what->pmk));
 	} else {
 		hakios_say("apple80211: A JOIN WITH A KEY OF KIND %u (%u bytes) IS REFUSED: the station takes a passphrase of 8 to 63 "
-		    "bytes (kind 10) or its key of 32 (kind 6), nothing else (WEP is not done)\n", asked->key_cipher, asked->key_length);
+		    "bytes (kind 10) or its key of 32 (kind 6), nothing else (WEP is not done)\n", key_cipher, key_length);
 		error = EINVAL;
 		goto out;
 	}
@@ -737,6 +798,10 @@ out:
 	if (asked != NULL) {
 		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
 		kfree_data(asked, sizeof(*asked));
+	}
+	if (asked26 != NULL) {
+		memset_s(asked26, sizeof(*asked26), 0, sizeof(*asked26));
+		kfree_data(asked26, sizeof(*asked26));
 	}
 	if (what != NULL) {
 		memset_s(what, sizeof(*what), 0, sizeof(*what));

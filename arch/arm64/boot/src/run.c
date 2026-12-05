@@ -136,6 +136,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("no kernel in payload\n");
 		return 0;
 	}
+	if (!op13_wifi_boot_ready && pi.wififw != NULL && pi.wififw_size > 0 && pi.cmdline != NULL) {
+		int want_wifi = 0;
+
+		for (const char *c = pi.cmdline; *c; c++) {
+			if ((c == pi.cmdline || c[-1] == ' ') && starts_with(c, "wifi=1") &&
+			    (c[6] == '\0' || c[6] == ' ')) {
+				want_wifi = 1;
+				break;
+			}
+		}
+		if (want_wifi && op13_wifi_auto_bringup((uint64_t)(uintptr_t)pi.wififw, pi.wififw_size) != 0) {
+			print("op13-wifi: auto bring-up failed; continuing boot without Wi-Fi lease\n");
+		}
+	}
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
 	}

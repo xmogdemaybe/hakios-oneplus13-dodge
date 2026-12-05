@@ -41,9 +41,12 @@ static int op13_wifi_set=-1; /* the radio's set, once the survey has read the ch
 #define op13_wifi_files (op13_wifi_sets[op13_wifi_set].files)
 /* where the set's own bytes begin in the staged image (the image's start until the revision is known: nothing
  * is taken from it then), and where a file of the set begins */
+static uint64_t op13_wifi_fw_base;
+
 static const uint8_t *op13_wifi_image(void)
 {
- return (const uint8_t *)(uintptr_t)(PAYLOAD_BASE+(op13_wifi_set>=0?op13_wifi_sets[op13_wifi_set].base:0u));
+ return (const uint8_t *)(uintptr_t)((op13_wifi_fw_base ? op13_wifi_fw_base : (uint64_t)PAYLOAD_BASE) +
+     (op13_wifi_set >= 0 ? op13_wifi_sets[op13_wifi_set].base : 0u));
 }
 #define OP13_WIFI_FILE_AT(f) ((uintptr_t)(op13_wifi_image()+(f)->offset))
 #endif

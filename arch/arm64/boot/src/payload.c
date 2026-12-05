@@ -13,6 +13,8 @@ struct payload_info {
 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
 	const uint8_t *identity;        /* which iPhone Darwin is told it runs on (identity_given.c), when the payload says */
 	uint32_t identity_size;
+	const uint8_t *wififw;
+	uint32_t wififw_size;
 	int usb_mode;
 };
 
@@ -221,6 +223,9 @@ parse_payload(struct payload_info *pi, int verbose)
 		} else if (str_eq(name, "identity")) {
 			pi->identity = p + sizeof(*e);           /* made from the IPSW of whoever boots it: identity_given.c */
 			pi->identity_size = e->size;
+		} else if (str_eq(name, "wififw")) {
+			pi->wififw = p + sizeof(*e);
+			pi->wififw_size = e->size;
 		} else if (str_eq(name, "usb")) {
 			pi->usb_mode = 1;                         /* stay in the loader and take commands over USB */
 		}

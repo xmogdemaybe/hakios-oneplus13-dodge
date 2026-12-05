@@ -102,5 +102,9 @@ void	 lx_stop(void);
 int	 lx_transmit(const unsigned char *frame, unsigned long length);
 /* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */
 int	 lx_prepare(void);
+/* ath12k queries whether verified platform calibration is available (0: no). */
+int	 lx_os_radio_calibrated(void);
+/* Nonzero when a join is waiting behind an active scan and the scan should stop early. */
+int	 lx_os_scan_abort(void);
 
 #endif

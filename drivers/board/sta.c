@@ -52,6 +52,7 @@ static bool sta_on;                             /* the radio's power, as last as
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
+static volatile bool sta_join_pending;
 static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
 static bool asked_join_by_darwin;               /* ... asked for with hakios_sta_ask_join(), not by this file itself */
@@ -182,6 +183,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			join = asked_join_what;
 			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_join = false;
+			sta_join_pending = false;
 		} else {
 			do_scan = true;
 			scan = asked_scan_what;
@@ -305,6 +307,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 		 * not tried by the next either.
 		 */
 		asked_power = asked_scan = asked_join = asked_leave = false;
+		sta_join_pending = false;
 		bzero(&asked_join_what, sizeof(asked_join_what));
 		rejoin_at = 0;
 		rejoining = false;
@@ -386,6 +389,12 @@ hakios_sta_busy(void)
 	return busy;
 }
 
+bool
+hakios_sta_join_pending(void)
+{
+	return sta_join_pending;
+}
+
 int
 hakios_sta_ask_power(bool on)
 {
@@ -399,6 +408,7 @@ hakios_sta_ask_power(bool on)
 	asked_power_on = on;
 	if (!on) {
 		asked_scan = asked_join = asked_leave = false;
+		sta_join_pending = false;
 		rejoin_at = 0;
 	}
 	lck_mtx_unlock(&sta_lock);
@@ -435,6 +445,7 @@ ask_join(const struct hakios_sta_join *what, bool by_darwin)
 	rejoin_at = 0;
 	asked_join_what = *what;
 	asked_join = true;
+	sta_join_pending = true;
 	asked_join_by_darwin = by_darwin;
 	asked_leave = false;
 	return 0;
@@ -491,6 +502,7 @@ hakios_sta_ask_leave(void)
 	}
 	asked_leave = true;
 	asked_join = false;
+	sta_join_pending = false;
 	rejoin_at = 0;
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	bzero(&fallback, sizeof(fallback));

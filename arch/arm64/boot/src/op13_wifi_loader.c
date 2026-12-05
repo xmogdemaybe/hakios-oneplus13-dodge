@@ -9,9 +9,19 @@ uefi_page_translation(uint64_t address)
 }
 
 static int op13_wifi_boot_ready;
+static int op13_wifi_auto_mode;
 static unsigned op13_wifi_wmi_mailbox_size;
 static uint8_t op13_wifi_wmi_mailbox[6300];
 static int download_to_wmi;
+
+static void
+op13_wifi_fb_reply(const char *code, const char *text)
+{
+	if (!op13_wifi_auto_mode) {
+		fb_reply(code, text);
+	}
+}
+#define fb_reply op13_wifi_fb_reply
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
@@ -143,7 +153,7 @@ static int
 op13_wifi_smmu_step(int step)
 {
 	if (step == 7) {
-		volatile uint8_t *img = (volatile uint8_t *)PAYLOAD_BASE;
+		volatile uint8_t *img = (volatile uint8_t *)(uintptr_t)(op13_wifi_fw_base ? op13_wifi_fw_base : (uint64_t)PAYLOAD_BASE);
 		print("wifi-step 7: fw at %x: %x %x %x %x\n", (uint64_t)(uintptr_t)img,
 		    (uint64_t)img[0], (uint64_t)img[1], (uint64_t)img[2], (uint64_t)img[3]);
 		uint32_t link = *(volatile uint32_t *)0x40000080;
@@ -174,3 +184,50 @@ op13_wifi_smmu_step(int step)
 	default: return -1;
 	}
 }
+
+static int
+op13_wifi_auto_bringup(uint64_t fw_base, uint32_t fw_size)
+{
+	static const int steps[] = { 9, 8, 6, 7, 2, 1, 3, 0 };
+	const char *err;
+	int rc;
+
+	print("op13-wifi: auto bring-up start (fw=%x bytes=%x)\n", fw_base, (uint64_t)fw_size);
+	op13_wifi_fw_base = fw_base;
+	op13_wifi_auto_mode = 1;
+	if ((rc = op13_wifi_rails_vote()) != 0) {
+		print("op13-wifi: auto rails failed rc=%d\n", (uint64_t)(int64_t)rc);
+		goto out;
+	}
+	if ((err = op13_wifi_clocks_on()) != NULL) {
+		print("op13-wifi: auto clocks failed (%s)\n", err);
+		rc = -1;
+		goto out;
+	}
+	op13_wifi_mhi_survey();
+	if (!op13_wifi_mhi_ready) {
+		print("op13-wifi: auto survey failed\n");
+		rc = -2;
+		goto out;
+	}
+	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		rc = op13_wifi_smmu_step(steps[i]);
+		if (rc != 0) {
+			print("op13-wifi: auto smmu step %d failed rc=%d\n", (uint64_t)steps[i], (uint64_t)(int64_t)rc);
+			goto out;
+		}
+	}
+	rc = op13_wifi_transfer_prepare();
+	if (rc != 0) {
+		print("op13-wifi: auto transfer-prepare failed rc=%d\n", (uint64_t)(int64_t)rc);
+		goto out;
+	}
+	download_to_wmi = 0;
+	op13_wifi_boot_ready = 1;
+	print("op13-wifi: auto bring-up complete\n");
+out:
+	op13_wifi_auto_mode = 0;
+	return rc;
+}
+
+#undef fb_reply

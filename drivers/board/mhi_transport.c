@@ -22,8 +22,10 @@
 #include "mhi_wire.h"
 #include "mhi_mmio.h"
 #include "mhi_window.h"
+#define HAKIOS_WCN7850_ATH12K 1
 extern vm_offset_t ml_io_map(vm_offset_t,vm_size_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t,vm_size_t,unsigned int);
+extern uint64_t hakios_normal_nc_lo,hakios_normal_nc_hi;
 extern kern_return_t thread_terminate(thread_t);
 extern void loader_log_putc(char);
 static void peach_log(const char *format,...) __printflike(1,2);
@@ -234,7 +236,10 @@ int op13_peach_transport_init(void)
  if(s->flags!=OP13_MHI_TRANSFER||s->version!=1||s->bytes!=sizeof(*s)||(s->pool_bytes!=0x4000000&&s->pool_bytes!=0x8000000)||
     s->pool_pa<0x80000000||s->pool_pa>=(UINT64_C(1)<<36)||s->pool_pa>s->pool_pa+s->pool_bytes||
     s->bar0!=0x40400000||s->bar0_bytes!=0x200000){printf("op13-wifi: transfer lease header refused; no MMIO\n");return 1;}
+ uint64_t prev_nc_lo=hakios_normal_nc_lo,prev_nc_hi=hakios_normal_nc_hi;
+ hakios_normal_nc_lo=s->pool_pa;hakios_normal_nc_hi=s->pool_pa+s->pool_bytes;
  peach.pool=ml_io_map_unmappable(s->pool_pa,s->pool_bytes,VM_WIMG_WCOMB);
+ hakios_normal_nc_lo=prev_nc_lo;hakios_normal_nc_hi=prev_nc_hi;
  if(!peach.pool){printf("op13-wifi: reserved DMA mapping failed; no MMIO\n");return 1;}
  int rc=op13_mhi_adopt(&peach.host,&peach.lease,(void*)peach.pool,&peach_ops,0,0);
  if(rc){printf("op13-wifi: MHI transfer lease refused=%d; no MMIO\n",rc);return 1;}

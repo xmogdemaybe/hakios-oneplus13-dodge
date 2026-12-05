@@ -126,6 +126,7 @@ int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);
 bool     hakios_sta_join_by_darwin(void);
 int      hakios_sta_ask_leave(void);
 bool     hakios_sta_busy(void);                                        /* something asked for is not over yet */
+bool     hakios_sta_join_pending(void);                                /* a join has been asked for and not started yet */
 bool     hakios_sta_powered(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
 bool     hakios_sta_heard(unsigned index, struct hakios_sta_bss *bss);

@@ -3161,6 +3161,13 @@ step_exchange(void)
 bool
 hakios_wifi_radio_window(uint64_t *physical, uint64_t *size)
 {
+#if CONFIG_WIFI_WCN7850
+	if (hakios_board_has(HAKIOS_HAS_WIFI_WCN7850)) {
+		*physical = 0x40400000u;
+		*size = 0x200000u;
+		return true;
+	}
+#endif
 	if (!hakios_board_has(HAKIOS_HAS_WIFI_WCN6750)) {
 		return false;
 	}

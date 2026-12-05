@@ -35,6 +35,13 @@
 #include "kernel.h"
 #include "cache.h"
 #include "board.h"
+#include "kconfig.h"
+
+#if CONFIG_WIFI_WCN7850
+extern int lx_os_peach_ready(void);
+extern void *op13_peach_radio_memory(unsigned long, unsigned long long *);
+extern unsigned op13_peach_option(const char *);
+#endif
 
 #define say hakios_wifi_say
 
@@ -87,6 +94,11 @@ lx_reserve_radio_pool(void)
 void *
 lx_os_radio_memory(unsigned long size, unsigned long long *address)
 {
+#if CONFIG_WIFI_WCN7850
+	if (lx_os_peach_ready()) {
+		return op13_peach_radio_memory(size, address);
+	}
+#endif
 	vm_offset_t cached = 0, uncached;
 	uint64_t physical;
 	bool early = false;
@@ -258,6 +270,11 @@ lx_os_random(void *buffer, unsigned long size)
 unsigned
 lx_os_option(const char *name)
 {
+#if CONFIG_WIFI_WCN7850
+	if (lx_os_peach_ready()) {
+		return op13_peach_option(name);
+	}
+#endif
 	return hakios_wifi_option(name);
 }
 
@@ -286,6 +303,11 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
 int
 lx_os_rproc_boot(void)
 {
+#if CONFIG_WIFI_WCN7850
+	if (lx_os_peach_ready()) {
+		return 0;
+	}
+#endif
 	return hakios_wifi_dsp_is_up() ? 0 : ENXIO;
 }
 
@@ -299,6 +321,12 @@ int
 lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *passphrase, unsigned *passphrase_length)
 {
 	return hakios_wifi_network(name, name_length, passphrase, passphrase_length);
+}
+
+int
+lx_os_scan_abort(void)
+{
+	return hakios_sta_join_pending() ? 1 : 0;
 }
 
 /* ---- frames: the radio as the link behind en0 (sys/board/net.h) ------------------------------------ */

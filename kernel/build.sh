@@ -202,9 +202,15 @@ update $SL/include/kernel/os/firehose_types.defs < libdispatch/src/firehose/fire
 # (as darwin-renoir/xnu-build.sh): the kernel, not the kext SDK's symbol sets (config/), whose
 # kextsymboltool check fails on the exports a BCM2837 kernel does not have. xnu-12377's MakeInc.cmd
 # names /usr/bin/plutil, so the no-op wrapper is passed as well.
-# The Wi-Fi driver (Linux's ath11k on kernel/lx), when kernel/lx/build.sh has made it: an object linked into
+# The Wi-Fi driver (Linux's ath11k or ath12k), when its build script has made it: an object linked into
 # the kernel. Without it the kernel has no radio, and wifi=1 says so.
-WIFI_OBJECT=$XNUDEPS/build/ath11k/out/ath11k.o
+if [ -z "${WIFI_OBJECT:-}" ]; then
+	if [ -f "$XNUDEPS/build/ath12k/out/ath12k.o" ] && [ "${WIFI_DRIVER:-ath12k}" = ath12k ]; then
+		WIFI_OBJECT=$XNUDEPS/build/ath12k/out/ath12k.o
+	else
+		WIFI_OBJECT=$XNUDEPS/build/ath11k/out/ath11k.o
+	fi
+fi
 [ -f "$WIFI_OBJECT" ] || WIFI_OBJECT=
 # (make does not know the kernel depends on it: an ath11k.o newer than the linked kernel would not be in it, the old
 # driver linked again from the link's leftovers. Those go, and the kernel is linked anew with it.)

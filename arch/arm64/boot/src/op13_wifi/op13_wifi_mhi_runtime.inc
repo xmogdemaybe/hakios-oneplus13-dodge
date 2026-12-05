@@ -232,12 +232,12 @@ static void op13_wifi_mhi_stop_failed(void)
  op13_wifi_mhi_stopped=1;
  print("op13-wifi-mhi: endpoint stopped after failure; buffers/context retained until cold reset\n");
 }
-static int op13_wifi_mhi_poll(void)
+static int op13_wifi_mhi_poll_mode(int mode)
 {
  struct mhi_host *h=&op13_wifi_mhi_host;
  if(!h->allocated||!h->powered||op13_wifi_mhi_stopped)return -1;
  efi_status s=BS->set_watchdog_timer(20,0x10000,0,0);if(EFI_ERROR(s))return -2;
- uint64_t begin=op13_wifi_mhi_op_time(0);
+ uint64_t begin=op13_wifi_mhi_op_time(0),done_at=0;
  while(op13_wifi_mhi_op_time(0)-begin<10000000000ULL){
   mhi_host_interrupt(h,-1);
   if(h->failed||h->ee==MHI_HOST_EE_RDDM||h->state==MHI_HOST_STATE_SYS_ERR||op13_wifi_mhi_adapter_fault)break;
@@ -249,6 +249,17 @@ static int op13_wifi_mhi_poll(void)
    if(mhi_host_send(h,20,ack,sizeof ack)){op13_wifi_mhi_adapter_fault=1;break;}
   }
   if(op13_wifi_qmi_waiting&&op13_wifi_qmi_response)break;
+  if(mode!=0){
+   int ready=(mode==1)?(op13_wifi_wlfw_node&&op13_wifi_wlfw_port):
+             (mode==2)?op13_wifi_cap_received:
+             (mode==3)?op13_wifi_mem_received:
+             (mode==4)?op13_wifi_mem_ready:
+             (mode==5)?op13_wifi_fw_init_done:0;
+   if(ready){
+    if(!done_at)done_at=op13_wifi_mhi_op_time(0);
+    if(!op13_wifi_qrtr_ack_pending&&op13_wifi_mhi_op_time(0)-done_at>=50000000ULL)break;
+   }
+  }
   BS->stall(200);
  }
  int failed=h->failed||h->ee!=MHI_HOST_EE_AMSS||h->state==MHI_HOST_STATE_SYS_ERR||op13_wifi_mhi_adapter_fault;
@@ -263,6 +274,7 @@ static int op13_wifi_mhi_poll(void)
  if(failed)op13_wifi_mhi_stop_failed();
  return failed?-3:0;
 }
+static int op13_wifi_mhi_poll(void){return op13_wifi_mhi_poll_mode(0);}
 static int op13_wifi_mhi_runtime(void)
 {
  if(op13_wifi_mhi_prepare())return -1;
@@ -288,7 +300,7 @@ static int op13_wifi_mhi_runtime(void)
  int rc=mhi_host_init(&op13_wifi_mhi_host,&ops,0,&cfg);
  print("op13-wifi-mhi: host init=%d DMA used=%x\n",(uint64_t)(int64_t)rc,op13_wifi_mhi_used);
  if(rc)return rc;
- fb_reply("INFO","MHI runtime firmware boot next; all DMA buffers privately owned");
+ if(!op13_wifi_auto_mode)fb_reply("INFO","MHI runtime firmware boot next; all DMA buffers privately owned");
  efi_status s=BS->set_watchdog_timer(30,0x10000,0,0);if(EFI_ERROR(s))return -2;
  rc=mhi_host_power_up(&op13_wifi_mhi_host);
  BS->set_watchdog_timer(0,0,0,0);
@@ -301,7 +313,7 @@ static int op13_wifi_mhi_runtime(void)
  BS->set_watchdog_timer(0,0,0,0);
  print("op13-wifi-qrtr: HELLO queued result=%d; checking firmware service announcements\n",(uint64_t)(int64_t)rc);
  if(rc){op13_wifi_mhi_stop_failed();return -5;}
- return op13_wifi_mhi_poll();
+ return op13_wifi_mhi_poll_mode(1);
 }
 
 static int op13_wifi_qmi_cap(void)
@@ -314,7 +326,7 @@ static int op13_wifi_qmi_cap(void)
  BS->set_watchdog_timer(0,0,0,0);
  print("op13-wifi-qmi: read-only CAP request queued result=%d\n",(uint64_t)(int64_t)rc);
  if(rc){op13_wifi_mhi_stop_failed();return -3;}
- rc=op13_wifi_mhi_poll();
+ rc=op13_wifi_mhi_poll_mode(2);
  print("op13-wifi-qmi: capability query received=%d result=%d; no radio mode or calibration writes\n",(uint64_t)op13_wifi_cap_received,(uint64_t)op13_wifi_cap.result);
  return rc?rc:(!op13_wifi_cap_received||op13_wifi_cap.result)?-4:0;
 }
@@ -363,7 +375,7 @@ static int op13_wifi_qmi_init(void)
   0x24,2,0,32,0, 0x25,1,0,1,
   0x26,18,0, 0,2,0,1,1,1, 0,0,0,0,0,0, 0,0,0,0,0,0};
  rc=op13_wifi_qmi_transaction(3,0x34,host,sizeof host);
- if(!rc&&!op13_wifi_mem_received)rc=op13_wifi_mhi_poll();
+ if(!rc&&!op13_wifi_mem_received)rc=op13_wifi_mhi_poll_mode(3);
  print("op13-wifi-qmi: init result=%d memory-request-received=%d; radio not configured\n",(uint64_t)(int64_t)rc,(uint64_t)op13_wifi_mem_received);
  return rc;
 }
@@ -387,7 +399,7 @@ static int op13_wifi_qmi_memory(void)
  __asm__ volatile("dsb sy":::"memory");
  BS->set_watchdog_timer(0,0,0,0);
  int rc=op13_wifi_qmi_transaction(4,0x36,tlvs,size);
- if(!rc&&!op13_wifi_mem_ready)rc=op13_wifi_mhi_poll();
+ if(!rc&&!op13_wifi_mem_ready)rc=op13_wifi_mhi_poll_mode(4);
  print("op13-wifi-qmi: memory setup result=%d FW_MEM_READY=%d\n",(uint64_t)(int64_t)rc,(uint64_t)op13_wifi_mem_ready);
  return rc?rc:op13_wifi_mem_ready?0:-4;
 }
@@ -506,7 +518,7 @@ static int op13_wifi_qmi_files(void)
  rc=op13_wifi_qmi_dma_file(3,0x3c,0x3100000);if(rc)return rc;
  rc=op13_wifi_qmi_dma_file(4,0x5a,0x3200000);if(rc)return rc;
  rc=op13_wifi_qmi_qdss();if(rc)return rc;
- rc=op13_wifi_mhi_poll();if(rc)return rc;
+ rc=op13_wifi_mhi_poll_mode(5);if(rc)return rc;
  /* Re-register the identical client/subscriptions to read firmware's state
   * bitmap; no host-cap reset, radio mode, or new resources. */
  rc=op13_wifi_qmi_transaction(op13_wifi_files_txn++,0x20,op13_wifi_qmi_indications,sizeof op13_wifi_qmi_indications);
