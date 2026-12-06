@@ -136,6 +136,18 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("no kernel in payload\n");
 		return 0;
 	}
+	if (pi.cmdline != NULL) {
+		for (const char *c = pi.cmdline; *c; c++) {
+			if ((c == pi.cmdline || c[-1] == ' ') && starts_with(c, "slider_power=1") &&
+			    (c[14] == '\0' || c[14] == ' ')) {
+				int rc = op13_slider_rail_vote();
+				if (rc != 0) {
+					print("op13-slider-rail: vote failed rc=%d\n", (uint64_t)(int64_t)rc);
+				}
+				break;
+			}
+		}
+	}
 	if (!op13_wifi_boot_ready && pi.wififw != NULL && pi.wififw_size > 0 && pi.cmdline != NULL) {
 		int want_wifi = 0;
 

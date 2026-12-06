@@ -1802,6 +1802,279 @@ sb_clip_hold_install(void)
 	method_setImplementation(m, (IMP)sb_add_modifier);
 }
 
+#ifndef SB_RINGER_HUD_ADDR
+#define SB_RINGER_HUD_ADDR              0UL
+#endif
+#ifndef SB_RINGER_HUD_VC_ADDR
+#define SB_RINGER_HUD_VC_ADDR           0UL
+#endif
+
+#define SLIDER_MOON_TAG                 0x6d6f6f6e
+
+static id
+sb_send0(id object, const char *selector)
+{
+	return object != nil ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector)) : nil;
+}
+
+static unsigned long
+sb_count_of(id array)
+{
+	return array != nil ? ((unsigned long (*)(id, SEL))objc_msgSend)(array, sel_registerName("count")) : 0;
+}
+
+static id
+sb_item_at(id array, unsigned long i)
+{
+	return ((id (*)(id, SEL, unsigned long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), i);
+}
+
+static BOOL
+sb_kind_of(id object, const char *class_name)
+{
+	Class cls = objc_getClass(class_name);
+
+	return object != nil && cls != Nil && ((BOOL (*)(id, SEL, Class))objc_msgSend)(object, sel_registerName("isKindOfClass:"), cls);
+}
+
+static void
+sb_set_hidden(id view, BOOL hidden)
+{
+	((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setHidden:"), hidden);
+}
+
+static const char *
+sb_error_text(id error)
+{
+	id text = error != nil ? sb_send0(error, "description") : nil;
+	const char *utf8 = text != nil ? ((const char *(*)(id, SEL))objc_msgSend)(text, sel_registerName("UTF8String")) : NULL;
+
+	return utf8 != NULL ? utf8 : "(no error)";
+}
+
+/* Locate the ringer HUD view controller (ObjC selector on 16.5, verified objc_direct on 23G90). */
+static id
+slider_hud_vc(id control)
+{
+	if (control == nil) {
+		return nil;
+	}
+	if (class_getInstanceMethod(object_getClass(control), sel_registerName("ringerHUDViewController")) != NULL) {
+		return sb_send0(control, "ringerHUDViewController");
+	}
+	if (SB_RINGER_HUD_VC_ADDR != 0) {
+		uintptr_t addr = SB_RINGER_HUD_VC_ADDR + slide;
+
+		if (*(const uint32_t *)addr == 0xb4000100u) {
+			return ((id (*)(id))addr)(control);
+		}
+	}
+	return nil;
+}
+
+/* Restyle SBRingerPillView as a Do Not Disturb banner when the slider is in its top stop. */
+static bool
+pill_dress_now(id control, bool dnd)
+{
+	static id saved[4];
+	id vc = slider_hud_vc(control);
+	id pill = nil, bell = nil, subviews;
+	unsigned label = 0;
+
+	if (vc == nil) {
+		return false;
+	}
+	if (class_getInstanceMethod(object_getClass(vc), sel_registerName("pillView")) != NULL) {
+		pill = sb_send0(vc, "pillView");
+	}
+	if (pill == nil) {
+		subviews = sb_send0(sb_send0(vc, "view"), "subviews");
+		for (unsigned long i = 0; i < sb_count_of(subviews) && pill == nil; i++) {
+			id item = sb_item_at(subviews, i);
+
+			if (sb_kind_of(item, "SBRingerPillView")) {
+				pill = item;
+			}
+		}
+	}
+	if (pill == nil) {
+		return false;
+	}
+	subviews = sb_send0(pill, "subviews");
+	for (unsigned long i = 0; i < sb_count_of(subviews); i++) {
+		id view = sb_item_at(subviews, i);
+
+		if (sb_kind_of(view, "BSUICAPackageView")) {
+			id moon = ((id (*)(id, SEL, long))objc_msgSend)(pill, sel_registerName("viewWithTag:"), SLIDER_MOON_TAG);
+
+			sb_set_hidden(view, dnd);
+			if (dnd && moon == nil) {
+				id image = ((id (*)(Class, SEL, CFStringRef))objc_msgSend)(objc_getClass("UIImage"),
+				    sel_registerName("systemImageNamed:"), CFSTR("moon.fill"));
+
+				moon = ((id (*)(id, SEL, id))objc_msgSend)(sb_send0((id)objc_getClass("UIImageView"), "alloc"),
+				    sel_registerName("initWithImage:"), image);
+				((void (*)(id, SEL, long))objc_msgSend)(moon, sel_registerName("setTag:"), SLIDER_MOON_TAG);
+				((void (*)(id, SEL, long))objc_msgSend)(moon, sel_registerName("setContentMode:"), 1);
+				((void (*)(id, SEL, id))objc_msgSend)(moon, sel_registerName("setTintColor:"),
+				    sb_send0((id)objc_getClass("UIColor"), "systemIndigoColor"));
+				((void (*)(id, SEL, id))objc_msgSend)(pill, sel_registerName("addSubview:"), moon);
+			}
+			if (moon != nil) {
+				sb_set_hidden(moon, !dnd);
+			}
+			bell = view;
+		} else if (sb_kind_of(view, "UILabel") && label < 4) {
+			if (saved[label] == nil) {
+				saved[label] = sb_send0(sb_send0(view, "text"), "copy");
+			}
+			((void (*)(id, SEL, id))objc_msgSend)(view, sel_registerName("setText:"), !dnd ? saved[label] :
+			    (id)(label < 2 ? CFSTR("Do Not Disturb") : CFSTR("On")));
+			sb_send0(view, "invalidateIntrinsicContentSize");
+			label++;
+		} else if (sb_kind_of(view, "SBRingerVolumeSliderView")) {
+			sb_set_hidden(view, dnd);
+		}
+	}
+	sb_send0(pill, "invalidateIntrinsicContentSize");
+	sb_send0(pill, "setNeedsLayout");
+	sb_send0(sb_send0(pill, "superview"), "setNeedsLayout");
+	sb_send0(sb_send0(pill, "superview"), "layoutIfNeeded");
+	if (dnd && bell != nil) {
+		CGRect frame = ((CGRect (*)(id, SEL))objc_msgSend)(bell, sel_registerName("frame"));
+		id moon = ((id (*)(id, SEL, long))objc_msgSend)(pill, sel_registerName("viewWithTag:"), SLIDER_MOON_TAG);
+
+		if (moon != nil) {
+			frame.origin.x += frame.size.width / 6;
+			frame.origin.y += frame.size.height / 6;
+			frame.size.width *= 2.0 / 3;
+			frame.size.height *= 2.0 / 3;
+			((void (*)(id, SEL, CGRect))objc_msgSend)(moon, sel_registerName("setFrame:"), frame);
+		}
+	}
+	return true;
+}
+
+static void
+pill_dress(id control, bool dnd)
+{
+	if (pill_dress_now(control, dnd)) {
+		return;
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		(void)pill_dress_now(control, dnd);
+	});
+}
+
+/* Update SpringBoard ringer mute state and present the ringer/DND HUD on slider toggles. */
+static void
+slider_ringer(int position, bool hud)
+{
+	id app = sb_send0((id)objc_getClass("UIApplication"), "sharedApplication");
+	id control = app != nil ? sb_send0(app, "ringerControl") : nil;
+	BOOL silent = position == 2;
+	Class cls;
+
+	if (control == nil) {
+		say("hakios: slider: SpringBoard has no ringer control\n");
+		return;
+	}
+	cls = object_getClass(control);
+	if (class_getInstanceMethod(cls, sel_registerName("setRingerMuted:withFeedback:reason:clientType:")) != NULL) {
+		((void (*)(id, SEL, BOOL, BOOL, CFStringRef, unsigned long))objc_msgSend)(control,
+		    sel_registerName("setRingerMuted:withFeedback:reason:clientType:"), silent, hud ? YES : NO,
+		    CFSTR("hakios.slider"), 1UL);
+	} else if (class_getInstanceMethod(cls, sel_registerName("setRingerMuted:")) != NULL) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(control, sel_registerName("setRingerMuted:"), silent);
+	}
+	if (!hud) {
+		return;
+	}
+	if (class_getInstanceMethod(cls, sel_registerName("activateRingerHUDFromMuteSwitch:")) != NULL) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(control, sel_registerName("activateRingerHUDFromMuteSwitch:"), !silent);
+	} else if (SB_RINGER_HUD_ADDR != 0) {
+		uintptr_t addr = SB_RINGER_HUD_ADDR + slide;
+
+		if (*(const uint32_t *)addr == 0xb40000c0u) {
+			((void (*)(id, BOOL))addr)(control, silent);
+		}
+	}
+	say("hakios: slider: the ringer %s%s\n", silent ? "silent" : "rings",
+	    position == 3 ? ", the HUD as Do Not Disturb" : "");
+	pill_dress(control, position == 3);
+}
+
+static void
+slider_dnd(bool up)
+{
+	static int held = -1;
+	Class details_cls;
+	id service, error = nil;
+
+	if ((int)up == held) {
+		return;
+	}
+	say("hakios: slider: Do Not Disturb request %s\n", up ? "on" : "off");
+	if (objc_getClass("DNDModeAssertionService") == Nil) {
+		dlopen("/System/Library/PrivateFrameworks/DoNotDisturb.framework/DoNotDisturb", RTLD_NOW);
+	}
+	service = ((id (*)(Class, SEL, CFStringRef))objc_msgSend)(objc_getClass("DNDModeAssertionService"),
+	    sel_registerName("serviceForClientIdentifier:"), CFSTR("com.apple.springboard.donotdisturb.hid"));
+	if (service == nil) {
+		say("hakios: slider: no DoNotDisturb service\n");
+		return;
+	}
+	if (up) {
+		SEL details_sel = sel_registerName("userRequestedAssertionDetailsWithIdentifier:modeIdentifier:lifetime:");
+		id details, assertion;
+
+		details_cls = objc_getClass("DNDModeAssertionDetails");
+		if (details_cls == Nil || class_getClassMethod(details_cls, details_sel) == NULL) {
+			details_sel = sel_registerName("detailsWithIdentifier:modeIdentifier:lifetime:");
+		}
+		details = ((id (*)(Class, SEL, CFStringRef, CFStringRef, id))objc_msgSend)(details_cls, details_sel,
+		    CFSTR("com.apple.springboard.donotdisturb.hid"), CFSTR("com.apple.donotdisturb.mode.default"), nil);
+		assertion = ((id (*)(id, SEL, id, id *))objc_msgSend)(service,
+		    sel_registerName("takeModeAssertionWithDetails:error:"), details, &error);
+		say("hakios: slider: up: Do Not Disturb %s%s\n", assertion != nil ? "on" : "NOT TAKEN: ",
+		    assertion != nil ? "" : sb_error_text(error));
+		held = assertion != nil;
+	} else {
+		BOOL done = ((BOOL (*)(id, SEL, id *))objc_msgSend)(service,
+		    sel_registerName("invalidateAllActiveModeAssertionsWithError:"), &error);
+
+		if (held != -1 || !done) {
+			say("hakios: slider: Do Not Disturb of the slider %s%s\n", done ? "given up" : "NOT GIVEN UP: ",
+			    done ? "" : sb_error_text(error));
+		}
+		held = 0;
+	}
+}
+
+/* Synchronize ringer HUD and Do Not Disturb mode with com.hakios.slider state. */
+static void
+slider_focus(int token, bool hud)
+{
+	static dispatch_queue_t queue;
+	static dispatch_once_t once;
+	uint64_t state = 0;
+
+	if (notify_get_state(token, &state) != NOTIFY_STATUS_OK || state < 1 || state > 3) {
+		return;
+	}
+	slider_ringer((int)state, hud);
+	dispatch_once(&once, ^{
+		queue = dispatch_queue_create("com.hakios.slider.focus", NULL);
+	});
+	dispatch_async(queue, ^{
+		uint64_t latest = 0;
+
+		if (notify_get_state(token, &latest) == NOTIFY_STATUS_OK && latest >= 1 && latest <= 3) {
+			slider_dnd(latest == 3);
+		}
+	});
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1952,6 +2225,21 @@ hakios_springboard_init(void)
 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		unlock();
 	});
+	{
+		static bool slider_ready;
+		int slider_token = NOTIFY_TOKEN_INVALID;
+
+		if (notify_register_dispatch("com.hakios.slider", &slider_token, dispatch_get_main_queue(), ^(int t) {
+			if (slider_ready) {
+				slider_focus(t, true);
+			}
+		}) == NOTIFY_STATUS_OK) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				slider_ready = true;
+				slider_focus(slider_token, false);
+			});
+		}
+	}
 	notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {
 		layers();
 	});

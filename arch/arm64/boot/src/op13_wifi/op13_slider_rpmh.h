@@ -83,7 +83,7 @@ int op13_slider_rail_vote(void)
  struct op13_slider_cmd_db *c=0;struct op13_slider_rpmh *p=0;
  if(op13_slider_rail_client)return 0;
  if(EFI_ERROR(BS->locate_protocol(&cg,0,(void**)&c))||EFI_ERROR(BS->locate_protocol(&rg,0,(void**)&p))||
-    !c||!p||c->revision!=0x10000||p->revision!=0x10001||!p->create||!p->issue)return -2;
+    !c||!p||c->revision!=0x10000||p->revision!=0x10001||!c->address||!p->create||!p->issue)return -2;
  uint32_t address=0;
  efi_status cs=c->address(c,"pm_humu_l1",&address);
  print("op13-slider-rail: pm_humu_l1 address=%x status=%x\n",(uint64_t)address,cs);

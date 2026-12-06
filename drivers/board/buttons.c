@@ -584,12 +584,16 @@ out:
 	thread_terminate(current_thread());
 }
 
+#include "slider_ak09970.inc"
+
 void
 hakios_buttons_init(void)
 {
 	const struct hakios_board *board = hakios_board();
 	uint32_t enabled = 0, steps = 5, swap = 0;
 	thread_t thread;
+
+	hakios_op13_slider_init();
 
 	/*
 	 * On with the touch screen (the phone, somebody at it) unless buttons=0 says otherwise: a hand

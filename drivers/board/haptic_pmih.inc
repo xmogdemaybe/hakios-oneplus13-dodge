@@ -48,6 +48,7 @@ static const uint8_t pmih_brake_samples[8] = { 0xff, 0x3f, 0x1f, 0x00, 0x00, 0x0
 
 static struct hakios_spmi pmih_arb;
 static uint32_t pmih_amplitude = 0xc0;
+static uint32_t pmih_tap_ms = 9;
 static bool pmih_playing;
 static bool pmih_written;
 
@@ -359,8 +360,8 @@ pmih_configure(void)
 	if (!pmih_put(HAP_DRIVER, HAP_CFG_DRV_WF_SEL, 0x10 | 0x01, false)) {
 		return false;
 	}
-	say("haptic: PMIH010x configured: %u mV, %u us period, brake ff 3f 1f, sine waveforms, module enabled\n",
-	    PMIH_VMAX_MV, PMIH_LRA_PERIOD_US);
+	say("haptic: PMIH010x configured: %u mV, %u us period, tap %u ms, amp %#04x, brake ff 3f 1f, sine waveforms, module enabled\n",
+	    PMIH_VMAX_MV, PMIH_LRA_PERIOD_US, pmih_tap_ms, pmih_amplitude);
 	return true;
 }
 
@@ -395,9 +396,9 @@ pmih_drive(uint8_t amp, uint32_t ms)
 static uint8_t
 pmih_amplitude_for(uint32_t peak)
 {
-	uint32_t low = pmih_amplitude / 2u, third = 32767u / 3u;
+	uint32_t low = pmih_amplitude / 5u, full = 24000u;
 
-	return (uint8_t)(peak >= third ? pmih_amplitude : low + (pmih_amplitude - low) * peak / third);
+	return (uint8_t)(peak >= full ? pmih_amplitude : low + (pmih_amplitude - low) * peak / full);
 }
 
 static void
@@ -417,6 +418,7 @@ pmih_serve(void)
 {
 	enum { IDLE, TAP, LOOP, REST } state = IDLE;
 	uint64_t since = 0, rest_until = 0, last_look = 0, tap_onset = 0, followed = 0;
+	uint64_t tap_min_us = (uint64_t)pmih_tap_ms * 1000ull;
 	uint8_t driving = 0;
 
 	if (!haptic_register_dev()) {
@@ -443,7 +445,6 @@ pmih_serve(void)
 					pmih_playing = false;
 					wait_ms(4);
 				}
-				(void)pmih_clear_faults(NULL);
 				if (!pmih_put(HAP_PATTERN, HAP_PTN_DIRECT_PLAY, want, true) ||
 				    !pmih_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_PLAY | HAP_BRAKE_EN | HAP_SRC_DIRECT, true)) {
 					break;
@@ -472,12 +473,17 @@ pmih_serve(void)
 					say("haptic: vibration %u: iOS goes on playing (peak %u): max %u ms\n",
 					    loops, peak, HAPTIC_MAX_MS);
 				}
-			} else if ((quiet_us > heard_us && now - since >= 16000) || (!active && now - since > TAP_US)) {
-				if (pmih_playing && !pmih_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_SRC_DIRECT, true)) {
-					break;
+			} else {
+				uint64_t burst_us = (uint64_t)onset_frames * 1000ull / 48ull;
+				uint64_t want_us = burst_us > tap_min_us ? (burst_us < 18000ull ? burst_us : 18000ull) : tap_min_us;
+
+				if ((quiet_us > heard_us && now - since >= want_us) || (!active && now - since > TAP_US)) {
+					if (pmih_playing && !pmih_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_SRC_DIRECT, true)) {
+						break;
+					}
+					pmih_playing = false;
+					state = IDLE;
 				}
-				pmih_playing = false;
-				state = IDLE;
 			}
 			break;
 		case LOOP:
@@ -541,7 +547,7 @@ pmih_serve(void)
 				thread_block(THREAD_CONTINUE_NULL);
 			}
 		} else {
-			assert_wait_timeout((event_t)&onset_frames, THREAD_UNINT, 4000, NSEC_PER_USEC);
+			assert_wait_timeout((event_t)&onset_frames, THREAD_UNINT, state == TAP ? 1000 : 4000, NSEC_PER_USEC);
 			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
@@ -595,6 +601,10 @@ pmih_haptic_init(void)
 	PE_parse_boot_argn("haptic_amp", &pmih_amplitude, sizeof(pmih_amplitude));
 	if (pmih_amplitude > 0xff) {
 		pmih_amplitude = 0xc0;
+	}
+	PE_parse_boot_argn("haptic_tap_ms", &pmih_tap_ms, sizeof(pmih_tap_ms));
+	if (pmih_tap_ms < 4 || pmih_tap_ms > 30) {
+		pmih_tap_ms = 9;
 	}
 	if (kernel_thread_start(pmih_haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

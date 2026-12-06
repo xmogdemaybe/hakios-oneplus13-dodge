@@ -23,6 +23,8 @@
 | **Wi-Fi (`WCN7850` / `peach_v2`)** | Работает | `ath12k.o` + `mhi` lease handoff; автоматический bring-up в `oem run` за ~`0.16 с` (`wififw`), iOS 26 `908`-байтный `ASSOCIATE`, прерывание скана при Join, автоподключение через `fw/network`, DHCP (`en0`), проверен трафик в Safari (`2.4 ГГц`) |
 | **SSH и SCP по Wi-Fi** | Работает | `dropbear` + `mksh` (`/hakios/bin/sh`) + `scp`, авторизация только по Ed25519-ключам |
 | **Battery / ADSP (`batt_dsp=4`)** | Работает | `drivers/board/battery_adsp.c` + `drivers/iokit/BoardBattery.cpp`: SM8750 `PAS 36` (`adsp_dtb`) + `PAS 1` (`adsp`, `/fw` из `ADSP_FW`), `SMP2P`, `GLINK` (`IPCRTR`, `adsp_apps`, `PMIC_RTR_ADSP_APPS`), `QRTR`, `GPR`, read-only опрос OPlus PMIC + `ChargerData` (зелёная индикация зарядки в Настройки → Аккумулятор) и чистый перезапуск ADSP при повторном `oem run` |
+| **Хаптик (`PMIH010x`, `haptic=4`)** | Работает | `drivers/board/haptic_pmih.inc`: Qualcomm `PMIH010x hv-haptics` по SPMI v7 (`channels 648..650`, `7692 us`, `2400 mV`, `brake ff 3f 1f`, `hakios_spmi_lock()`), воспроизведение `/dev/hakios-haptic` из `HakiosAudio` с короткими кликами (`haptic_tap_ms=9`, 1 мс опрос, смягчённая кривая амплитуды), проверено `104` тапа / `9` вибраций (`0` fault'ов, `15006` чтений SPMI `0 failed`) |
+| **Алерт-слайдер (`AK09970`, `slider=1 slider_power=1`)** | Работает | `drivers/board/slider_ak09970.inc` + `arch/arm64/boot/src/op13_wifi/op13_slider_rpmh.h` (`pm_humu_l1` / `0x40700`, `1800 mV`) + `inject.c` + `inject_sb.c`: 3 положения (Звонок / Без звука / Не беспокоить), нативный HUD в `SpringBoard` (`23G90`) с иконкой луны для DND и системный `DNDModeAssertionService` (`donotdisturbd`) |
 | **Возврат / ребут** | Работает | `loader_return_after` возвращает управление в `xnuloader` с дампом лога (`oem logdump`); `fastboot reboot` (`PSCI_SYSTEM_RESET`) перезагружает в Android |
 
 ### Что осталось портировать
@@ -34,11 +36,9 @@
 | Компонент | Что уже есть / как переносится |
 | --- | --- |
 | **GPU Adreno 830 + Metal (`METAL=1`)** | Каркас iOS 26 (`adreno8/` + `annibalemetal.m` + 14-step DVFS) из `iola1999`, затем оптимизации (`setCull`, HSR, planar `IOSurface`) из `Filarh`, с прошивками `fw-gpu/` и клок/GDSC-кворками OP13 из `hakios_devices_dodge` (`~0.3 GiB` в системном образе) |
-| **Хаптик (`PMIH010x`)** | Драйвер `annibale_haptic.c` под iOS 26 (SPMI v7) с **обязательной** подстановкой параметров мотора OP13 (`7692 us`, `2400 mV`) из `hakios_devices_dodge` |
 | **Аудио (`AudioReach` + `AW88230`)** | Слой iOS 26 AudioReach / SMMU / `lowdma` / `mic` / `guard` из `iola1999`, но усилители — **строго `AW88230`** из `hakios_devices_dodge` (не `TFA986x` из K90). При интеграции задать **безопасную стартовую громкость `0%` (mute) или `1%`**, чтобы при отладке на проводе динамики не стартовали на высокой громкости |
 | **Bluetooth (`WCN7850`, UART SE14 H4)** | Слой iOS 26 Skywalk (`annibale_bt_*`) из `iola1999` + прошивки `fw-bt/` (`peach`/`peach_v2`) и питание `pcie_bt_en` из `hakios_devices_dodge` |
 | **Видеодекодер Iris VPU** | Общий блок SM8750 (`annibale_iris.c` / HFI Gen2) + `fw-video/vpu35_4v.mbn` из `hakios_devices_dodge` |
-| **Алерт-слайдер** | Перенос `hakios.slider*.c` из `hakios_devices_dodge` |
 | **Сон ядер / энергосбережение** | `psci_idle.c` и `soc_sleep.c` (RPMh TCS sleep sets) из `telegdyd` с адаптацией под SM8750 |
 | **Ядерный read-only UFS** | `annibale_ufshc.c` + патч UFSHCI 4.x (`hakios-metroid-sm8735`) для быстрого чтения системного раздела |
 
@@ -60,7 +60,7 @@
 | Путь | Назначение |
 | --- | --- |
 | `arch/arm64/boot/` | UEFI-загрузчик `xnuloader` (`loader.c`, `src/run.c`, `src/commands.c`, `src/op13_wifi/`, `mkpayload.py`, `mkboot.py`) и DTS плат (`boot/dts/dodge/{board.dts,soc.dtsi}`) |
-| `drivers/board/` | Драйверы периферии (`wifi.c`, `mhi*.c`, `lx.c`, `sta.c`, `apple80211.c`, `battery_adsp.c`, `synaptics.c`, `buttons.c`, `backlight.c`, `spmi.h` и др.) |
+| `drivers/board/` | Драйверы периферии (`wifi.c`, `mhi*.c`, `lx.c`, `sta.c`, `apple80211.c`, `battery_adsp.c`, `haptic_pmih.inc`, `slider_ak09970.inc`, `synaptics.c`, `buttons.c`, `backlight.c`, `spmi.h` и др.) |
 | `drivers/iokit/` | IOKit-обвязка (`BoardBattery.cpp` с `ChargerData` для iOS 26 и др.) |
 | `include/board/` | Общие заголовки между ядром, драйверами и `ath12k.o` |
 | `kernel/` | Скрипты сборки ядра (`build.sh`, `assemble.sh`, `export.sh`, `verify.sh`, патчи XNU) и `kernel/ath12k/build.sh` (сборка `ath12k.o` из `hakios_devices_dodge`) |
@@ -196,7 +196,7 @@ python3 "$REPO/arch/arm64/boot/mkpayload.py" \
   kernel="$KERNEL_BIN" \
   ramdisk="$IOS/root26-darwin.apfs" \
   wififw="$DODGE_REF/fw-wifi/combined.bin" \
-  --cmdline "rd=md0 hv_wdt_pet=1 loader_return_after=300 epoch=$(date +%s) cpus=8 gpu=0 touchscreen=1 buttons=1 buttons_swap=1 haptic=0 cpufreq=0 wifi=1 adsp=0 batt_dsp=4 batt_dsp_wait=8 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2 -v"
+  --cmdline "rd=md0 hv_wdt_pet=1 loader_return_after=300 epoch=$(date +%s) cpus=8 gpu=0 touchscreen=1 buttons=1 buttons_swap=1 haptic=4 haptic_tap_ms=9 slider=1 slider_power=1 slider_probe=1 cpufreq=0 wifi=1 adsp=0 batt_dsp=4 batt_dsp_wait=8 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2 -v"
 
 # 1. В стоковом bootloader (fastboot):
 $FB boot "$REPO/build/dodge-boot.img"
@@ -207,6 +207,7 @@ $FB stage "$IOS/system26-prune.apfs"
 $FB stage /tmp/payload.bin
 $FB oem run
 ```
+*(Для постоянной работы алерт-слайдера используйте калибровку своего экземпляра вместо `slider_probe=1`: в первом прогоне `slider_probe=1` печатает сырые `x,y,z` для верхнего/среднего/нижнего положений, из которых задаётся `slider_cal=xU,yU,zU,xM,yM,zM,xD,yD,zD`.)*
 
 Подключение по SSH (IP смотреть в **Настройки → Wi-Fi → (i)**):
 ```bash
@@ -226,7 +227,7 @@ $FB reboot
 ## 4. Теги и заметки
 - `dodge-ios26-23G90-stage1-8core` (`ca8fa8a4`) — Stage 1 (8 ядер, дисплей/подсветка, тач, кнопки, `SpringBoard`).
 - `dodge-ios26-23G90-stage2-wifi-ssh` (`475f93b4`) — Stage 2 + 3 (Wi-Fi `WCN7850`/`ath12k` + авто-bringup + SSH).
-- `common` (`b07b8d20`) — `~9.0 GiB` RAM + Battery / ADSP (`batt_dsp=4`, `ChargerData`).
+- `common` — `~9.0 GiB` RAM, Battery / ADSP (`batt_dsp=4`, `ChargerData`), Хаптик (`PMIH010x`, `haptic=4`) и Алерт-слайдер (`AK09970`, `slider=1 slider_power=1`).
 - Подробности оригинального проекта HakiOS см. в [Documentation/](Documentation/) и [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Лицензия

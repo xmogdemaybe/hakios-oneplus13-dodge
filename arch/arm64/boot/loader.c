@@ -56,6 +56,7 @@ static int op13_wifi_boot_ready;
 static uint64_t op13_wifi_lease_page(void);
 static int op13_wifi_publish_transfer(void);
 static int op13_wifi_auto_bringup(uint64_t fw_base, uint32_t fw_size);
+int op13_slider_rail_vote(void);
 
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
 #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
