@@ -253,6 +253,18 @@ config AUDIO_DSP
 	  sensor hub on the same DSP, its registry served over FastRPC: the motion, light and proximity sensors, steps
 	  (board/ssc.c, board/fastrpc.c).
 
+config BATTERY_ADSP
+	bool "SM8750 audio DSP and OPlus PMIC GLINK battery manager"
+	default y
+	select QCOM_SCM
+	select QCOM_SMEM
+	select QCOM_GLINK
+	select QCOM_QRTR
+	help
+	  Starts the SM8750 audio DSP (relocatable PAS 36/1, SMEM GLINK, QRTR, GPR) and polls
+	  the read-only OPlus PMIC GLINK battery manager (board/battery_adsp.c, the board's
+	  "battery-adsp", batt_dsp=1..4).
+
 config MODEM_SM7325
 	bool "SM7325's modem: started, its file systems, the SIM, data through the IPA"
 	default y

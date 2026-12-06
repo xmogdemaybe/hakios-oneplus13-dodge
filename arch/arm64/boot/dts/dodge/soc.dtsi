@@ -25,6 +25,23 @@
 		apps = <0x15000000>;
 	};
 
+	// IPC blocks (AOSS QMP, IPCC, SMEM, TCSR SMEM hardware mutex).
+	ipc {
+		aoss = <0x0c300000>;
+		ipcc = <0x00406000>;
+		smem = <0x81d00000>;
+		smem-size = <0x00200000>;
+		smem-lock = <0x01f43000>;
+	};
+
+	// RPMh command database and APPS RSC drv-2.
+	rpmh {
+		cmd-db = <0x81c60000>;
+		cmd-db-size = <0x00020000>;
+		rsc = <0x16520000>;
+		tcs-offset = <0x00000d00>;
+	};
+
 	// Display clocks and DSI0 controller (verified from hakios_devices_dodge).
 	clocks {
 		gcc = <0x00100000>;

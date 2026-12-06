@@ -133,6 +133,9 @@ hakios_drivers_init(void)
 	if (CONFIG_AUDIO_DSP) {
 		hakios_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
 	}
+	if (CONFIG_BATTERY_ADSP) {
+		hakios_battery_adsp_init();  /* boot-arg batt_dsp=1..4: SM8750 audio DSP + OPlus PMIC GLINK battery */
+	}
 	if (CONFIG_MODEM_SM7325) {
 		hakios_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */
 	}

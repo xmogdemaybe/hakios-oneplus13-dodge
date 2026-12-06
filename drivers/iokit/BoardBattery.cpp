@@ -199,6 +199,40 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 		OSSafeReleaseNULL(n);
 		OSSafeReleaseNULL(none);
 	}
+	{
+		OSDictionary * charger = OSDictionary::withCapacity(4);
+
+		if (charger != NULL) {
+			/*
+			 * iOS 26 powerd (BatteryChargingStateManager) skips charging iconography updates
+			 * for Settings > Battery unless ChargerData carries NotChargingReason and
+			 * TimeChargingThermallyLimited. Bit 0 of NotChargingReason signals EOC (full).
+			 */
+			unsigned long long reason = (b->external && (b->status == 4 || percent == 100)) ? 1ULL : 0ULL;
+			long long mv = b->external && b->usb_voltage_uv > 0 ? b->usb_voltage_uv / 1000 : 0;
+			long long ma = b->external && b->usb_current_ua > 0 ? b->usb_current_ua / 1000 : 0;
+			OSNumber * n;
+
+			if ((n = OSNumber::withNumber(reason, 64)) != NULL) {
+				charger->setObject("NotChargingReason", n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber(0ULL, 32)) != NULL) {
+				charger->setObject("TimeChargingThermallyLimited", n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) mv, 32)) != NULL) {
+				charger->setObject("ChargingVoltage", n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber((unsigned long long) ma, 32)) != NULL) {
+				charger->setObject("ChargingCurrent", n);
+				n->release();
+			}
+			object("ChargerData", charger);
+			charger->release();
+		}
+	}
 	updateStatus();
 }
 

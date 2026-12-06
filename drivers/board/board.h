@@ -70,6 +70,7 @@ enum {
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* Synaptics S3910 touch screen on SPI (board/synaptics.c) */
 	HAKIOS_HAS_WIFI_WCN7850    = 1u << 24,  /* WCN7850 Wi-Fi over PCIe MHI lease (board/mhi_transport.c) */
+	HAKIOS_HAS_BATTERY_ADSP    = 1u << 25,  /* SM8750 audio DSP + PMIC GLINK battery manager (board/battery_adsp.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */

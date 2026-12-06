@@ -501,6 +501,32 @@ def modem_firmware():
     print(f'mkimage26: the modem\'s firmware as /fw ({size / 1e6:.0f} MB)')
 
 
+def adsp_firmware():
+    """
+    ADSP_FW=DIR: the phone's ADSP firmware (adsp.mdt, adsp.b*, adsp_dtb.*, aw882xx_acf.bin) into /fw
+    of the system image, where drivers/board/battery_adsp.c reads it via root_file().
+    """
+    src = os.environ.get('ADSP_FW')
+    if not src:
+        return
+    if not os.path.isfile(os.path.join(src, 'adsp.mdt')):
+        raise SystemExit(f'mkimage26: ADSP_FW={src} has no adsp.mdt')
+    dst = os.path.join(WORK, 'fw')
+    os.makedirs(dst, exist_ok=True)
+    copied = 0
+    total = 0
+    for name in sorted(os.listdir(src)):
+        if (name == 'adsp.mdt' or name.startswith('adsp.b') or
+                name == 'adsp_dtb.mdt' or name.startswith('adsp_dtb.b') or
+                name == 'aw882xx_acf.bin'):
+            p = os.path.join(src, name)
+            if os.path.isfile(p):
+                shutil.copy2(p, os.path.join(dst, name))
+                copied += 1
+                total += os.path.getsize(p)
+    print(f'mkimage26: adsp firmware ({copied} files, {total / 1e6:.1f} MB) as /fw')
+
+
 def angels_placed():
     """
     The names of the jobs that are launch angels (System/Library/LaunchAngels of the IPSW), which go back to that
@@ -632,6 +658,7 @@ def main():
     if not minimal:
         package_prefix()
         modem_firmware()
+        adsp_firmware()
     for name in sorted(os.listdir(CACHE)):
         if name.endswith(('.symbols', '.atlas')):
             continue
