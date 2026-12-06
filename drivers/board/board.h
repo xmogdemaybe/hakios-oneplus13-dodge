@@ -71,6 +71,7 @@ enum {
 	HAKIOS_HAS_TOUCH_SYNAPTICS = 1u << 23,  /* Synaptics S3910 touch screen on SPI (board/synaptics.c) */
 	HAKIOS_HAS_WIFI_WCN7850    = 1u << 24,  /* WCN7850 Wi-Fi over PCIe MHI lease (board/mhi_transport.c) */
 	HAKIOS_HAS_BATTERY_ADSP    = 1u << 25,  /* SM8750 audio DSP + PMIC GLINK battery manager (board/battery_adsp.c) */
+	HAKIOS_HAS_HAPTIC_PMIH010X = 1u << 26,  /* Qualcomm PMIH010x hv-haptics LRA over SPMI v7 (board/haptic_pmih.inc) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */

@@ -799,6 +799,20 @@ gain_for(uint32_t peak)
 	return (uint8_t)(peak >= third ? top : low + (top - low) * peak / third);
 }
 
+static bool
+haptic_register_dev(void)
+{
+	int major = cdevsw_add(-1, &haptic_cdevsw);
+
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
+		say("haptic: /dev/hakios-haptic cannot be made\n");
+		return false;
+	}
+	say("haptic: THE MOTOR PLAYS WHAT DARWIN PLAYS ON ITS ACTUATOR (/dev/hakios-haptic) from here on, until the run ends\n");
+	HakiosHapticsReady();           /* the service Darwin's haptic server waits for (iokit/Kernel/BoardHaptics.cpp) */
+	return true;
+}
+
 static void
 serve(void)
 {
@@ -806,14 +820,10 @@ serve(void)
 	uint64_t since = 0, rest_until = 0, last_look = 0, tap_onset = 0, followed = 0;
 	uint8_t playing_gain = 0;
 	unsigned follows = 0;                   /* how often the vibration playing now has changed strength */
-	int major = cdevsw_add(-1, &haptic_cdevsw);
 
-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
-		say("haptic: /dev/hakios-haptic cannot be made\n");
+	if (!haptic_register_dev()) {
 		return;
 	}
-	say("haptic: THE MOTOR PLAYS WHAT DARWIN PLAYS ON ITS ACTUATOR (/dev/hakios-haptic) from here on, until the run ends\n");
-	HakiosHapticsReady();           /* the service Darwin's haptic server waits for (iokit/Kernel/BoardHaptics.cpp) */
 	while (!broken) {
 		uint64_t now = now_us();
 		bool active = heard_us != 0 && now - heard_us < ACTIVE_US;
@@ -993,6 +1003,9 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+#include "spmi.h"
+#include "haptic_pmih.inc"
+
 void
 hakios_haptic_init(void)
 {
@@ -1001,9 +1014,21 @@ hakios_haptic_init(void)
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	/*
+	 * haptic_settle=N: how much of Darwin's waveform, in frames at 48 kHz, is heard before a tap starts (its
+	 * loudness says the tap's gain); 256 (5.3 ms of waveform) unless said. 0: by the clock only, SETTLE_US
+	 * after the waveform's first write.
+	 */
+	if (PE_parse_boot_argn("haptic_settle", &settle_frames, sizeof(settle_frames)) && settle_frames == 0) {
+		settle_frames = UINT32_MAX;
+	}
+	if (hakios_board_has(HAKIOS_HAS_HAPTIC_PMIH010X)) {
+		pmih_haptic_init();
+		return;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
+		say("haptic: disabled: this board's board.dts lists no haptic feature\n");
 		level = 0;
 		return;
 	}
@@ -1026,14 +1051,6 @@ hakios_haptic_init(void)
 		say("haptic: haptic_tap_gain=%#x is above Android's gain: 0x%02x\n", tap_gain, android_regs[AW_PLAYCFG2]);
 		tap_gain = android_regs[AW_PLAYCFG2];
 	}
-	/*
-	 * haptic_settle=N: how much of Darwin's waveform, in frames at 48 kHz, is heard before a tap starts (its
-	 * loudness says the tap's gain); 256 (5.3 ms of waveform) unless said. 0: by the clock only, SETTLE_US
-	 * after the waveform's first write.
-	 */
-	if (PE_parse_boot_argn("haptic_settle", &settle_frames, sizeof(settle_frames)) && settle_frames == 0) {
-		settle_frames = UINT32_MAX;
-	}
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
@@ -1043,6 +1060,10 @@ hakios_haptic_init(void)
 void
 hakios_haptic_quiesce(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_HAPTIC_PMIH010X)) {
+		pmih_haptic_quiesce();
+		return;
+	}
 	if (released && tlmm != 0) {
 		leaving = true;
 		reset_pin(false);

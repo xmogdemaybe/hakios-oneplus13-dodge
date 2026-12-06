@@ -291,13 +291,35 @@ hakios_spmi_read(vm_offset_t channel, uint8_t reg, uint8_t *bytes, uint32_t coun
 	return problem;
 }
 
+/* Write `count' (1 to 8) registers of a peripheral through a mapped write channel. The caller holds the bus. */
+static inline const char *
+hakios_spmi_write_bytes(vm_offset_t channel, uint8_t reg, const uint8_t *bytes, uint32_t count)
+{
+	uint32_t w0 = 0, w1 = 0;
+
+	if (count == 0 || count > 8) {
+		return "bad SPMI write count";
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		if (i < 4) {
+			w0 |= (uint32_t)bytes[i] << (8 * i);
+		} else {
+			w1 |= (uint32_t)bytes[i] << (8 * (i - 4));
+		}
+	}
+	wr(channel + CHANNEL_WDATA0, w0);
+	if (count > 4) {
+		wr(channel + CHANNEL_WDATA0 + 4, w1);
+	}
+	wr(channel + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4 | (count - 1));
+	return hakios_spmi_problem(hakios_spmi_wait(channel));
+}
+
 /* One write of one register, through a channel mapped for writing. The caller holds the bus. */
 static inline const char *
 hakios_spmi_write(vm_offset_t channel, uint8_t reg, uint8_t value)
 {
-	wr(channel + CHANNEL_WDATA0, value);
-	wr(channel + CHANNEL_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
-	return hakios_spmi_problem(hakios_spmi_wait(channel));
+	return hakios_spmi_write_bytes(channel, reg, &value, 1);
 }
 
 #endif /* HAKIOS_SPMI_H */
