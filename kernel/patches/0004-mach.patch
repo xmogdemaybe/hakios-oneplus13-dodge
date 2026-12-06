@@ -627,7 +627,7 @@ diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
 diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
 --- a/osfmk/kern/zalloc.c
 +++ b/osfmk/kern/zalloc.c
-@@ -172,7 +172,17 @@
+@@ -172,7 +172,17 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
  #define ZONE_MAP_VA_SIZE        (128ULL << 30)
  #else
  #define ZONE_MAP_MAX            (8ULL << 30)
@@ -645,4 +645,3 @@ diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
  #endif
  
  __enum_closed_decl(zm_len_t, uint16_t, {
-

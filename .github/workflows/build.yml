@@ -225,9 +225,14 @@ jobs:
           mkdir -p "$IOS/dyld-strip"
           ./arch/arm64/tools/pacstrip cache "$IOS/dyld-strip" "$IOS"/dyld/dyld_shared_cache_arm64e{,.[0-9]*}
           python3 ./darwin/tools/fips26.py "$IOS/dyld-strip"
-          LAUNCHDAEMONS="$IOS/jobs26" python3 ./darwin/tools/mkimage26.py --prune "$GITHUB_WORKSPACE/dist/system26-prune.apfs"
+          LAUNCHDAEMONS="$IOS/jobs26" ADSP_FW="$GITHUB_WORKSPACE/hakios_devices_dodge/fw-audio" \
+            python3 ./darwin/tools/mkimage26.py --prune "$GITHUB_WORKSPACE/dist/system26-prune.apfs"
           cp "$IOS/root26-darwin.apfs" "$GITHUB_WORKSPACE/dist/root26-darwin.apfs"
           cp "$GITHUB_WORKSPACE/hakios_devices_dodge/fw-wifi/combined.bin" "$GITHUB_WORKSPACE/dist/combined.bin"
+          cp ./arch/arm64/boot/mkpayload.py "$GITHUB_WORKSPACE/dist/mkpayload.py"
+          install -m 0755 ./darwin/tools/dodge-run.sh "$GITHUB_WORKSPACE/dist/run.sh"
+          bash -n "$GITHUB_WORKSPACE/dist/run.sh"
+          ( cd "$GITHUB_WORKSPACE/dist" && ./run.sh --payload-only && rm -f payload.bin )
           ls -lh "$GITHUB_WORKSPACE/dist/"
 
       - name: Upload build artifacts
