@@ -18,7 +18,7 @@ mkdir -p "$B"
 cd "$B"
 
 # Stage a writable copy of the driver + lx/lx12 glue so hakios_devices_dodge stays read-only.
-PATCH_VER=v2-scan-abort-2
+PATCH_VER=v3-peer0-fix
 SRC_HASH=$( (printf '%s\n' "$PATCH_VER"; find "$DODGE_ATH12K/src" "$DODGE_ATH12K/linuxref" "$DODGE_ATH12K/wifi" -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum | cut -d' ' -f1)
 if [ "$(cat .src.hash 2>/dev/null)" != "$SRC_HASH" ]; then
 	rm -rf src linuxref wifi obj out
@@ -43,6 +43,16 @@ for old, new in pairs:
     assert old in s, f"missing pattern in {path}: {old!r}"
     s = s.replace(old, new, 1)
 open(path, 'w').write(s)
+PY
+	# Allow valid peer_id 0 in DP peer lookups (upstream ath12k bug: !peer_id drops RX decrypt/TX completion on peer 0).
+	python3 - "$B/src/ath12k/dp_peer.c" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+old = 'if (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)'
+new = 'if (peer_id >= ATH12K_DP_PEER_ID_INVALID)'
+assert s.count(old) == 1, f"expected 1 {old!r} in {path}, got {s.count(old)}"
+open(path, 'w').write(s.replace(old, new, 1))
 PY
 	printf '%s\n' "$SRC_HASH" > .src.hash
 fi
