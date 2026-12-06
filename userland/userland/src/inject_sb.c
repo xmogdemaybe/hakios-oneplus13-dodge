@@ -2004,7 +2004,7 @@ slider_ringer(int position, bool hud)
 	pill_dress(control, position == 3);
 }
 
-static void
+static bool
 slider_dnd(bool up)
 {
 	static int held = -1;
@@ -2012,7 +2012,7 @@ slider_dnd(bool up)
 	id service, error = nil;
 
 	if ((int)up == held) {
-		return;
+		return true;
 	}
 	say("hakios: slider: Do Not Disturb request %s\n", up ? "on" : "off");
 	if (objc_getClass("DNDModeAssertionService") == Nil) {
@@ -2022,7 +2022,7 @@ slider_dnd(bool up)
 	    sel_registerName("serviceForClientIdentifier:"), CFSTR("com.apple.springboard.donotdisturb.hid"));
 	if (service == nil) {
 		say("hakios: slider: no DoNotDisturb service\n");
-		return;
+		return false;
 	}
 	if (up) {
 		SEL details_sel = sel_registerName("userRequestedAssertionDetailsWithIdentifier:modeIdentifier:lifetime:");
@@ -2038,7 +2038,8 @@ slider_dnd(bool up)
 		    sel_registerName("takeModeAssertionWithDetails:error:"), details, &error);
 		say("hakios: slider: up: Do Not Disturb %s%s\n", assertion != nil ? "on" : "NOT TAKEN: ",
 		    assertion != nil ? "" : sb_error_text(error));
-		held = assertion != nil;
+		held = assertion != nil ? 1 : -1;
+		return assertion != nil;
 	} else {
 		BOOL done = ((BOOL (*)(id, SEL, id *))objc_msgSend)(service,
 		    sel_registerName("invalidateAllActiveModeAssertionsWithError:"), &error);
@@ -2047,7 +2048,24 @@ slider_dnd(bool up)
 			say("hakios: slider: Do Not Disturb of the slider %s%s\n", done ? "given up" : "NOT GIVEN UP: ",
 			    done ? "" : sb_error_text(error));
 		}
-		held = 0;
+		held = done ? 0 : -1;
+		return done;
+	}
+}
+
+/* Retry transient DND XPC errors while donotdisturbd finishes launching. */
+static void
+slider_dnd_sync(dispatch_queue_t queue, int token, unsigned retries)
+{
+	uint64_t latest = 0;
+
+	if (notify_get_state(token, &latest) != NOTIFY_STATUS_OK || latest < 1 || latest > 3) {
+		return;
+	}
+	if (!slider_dnd(latest == 3) && retries > 0) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), queue, ^{
+			slider_dnd_sync(queue, token, retries - 1);
+		});
 	}
 }
 
@@ -2067,11 +2085,7 @@ slider_focus(int token, bool hud)
 		queue = dispatch_queue_create("com.hakios.slider.focus", NULL);
 	});
 	dispatch_async(queue, ^{
-		uint64_t latest = 0;
-
-		if (notify_get_state(token, &latest) == NOTIFY_STATUS_OK && latest >= 1 && latest <= 3) {
-			slider_dnd(latest == 3);
-		}
+		slider_dnd_sync(queue, token, 3);
 	});
 }
 
@@ -2227,6 +2241,8 @@ hakios_springboard_init(void)
 	});
 	{
 		static bool slider_ready;
+		static dispatch_source_t slider_timer;
+		static unsigned slider_checks;
 		int slider_token = NOTIFY_TOKEN_INVALID;
 
 		if (notify_register_dispatch("com.hakios.slider", &slider_token, dispatch_get_main_queue(), ^(int t) {
@@ -2234,10 +2250,32 @@ hakios_springboard_init(void)
 				slider_focus(t, true);
 			}
 		}) == NOTIFY_STATUS_OK) {
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-				slider_ready = true;
-				slider_focus(slider_token, false);
+			slider_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+			dispatch_source_set_timer(slider_timer, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+			    500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+			dispatch_source_set_event_handler(slider_timer, ^{
+				id app = sb_send0((id)objc_getClass("UIApplication"), "sharedApplication");
+				id control = app != nil ? sb_send0(app, "ringerControl") : nil;
+				Class win_cls = objc_getClass("UIWindow");
+				SEL all_sel = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+				id windows = (win_cls != Nil && class_getClassMethod(win_cls, all_sel) != NULL) ?
+				    ((id (*)(Class, SEL, BOOL, BOOL))objc_msgSend)(win_cls, all_sel, YES, YES) : nil;
+				bool has_ui = control != nil && sb_count_of(windows) > 0;
+
+				if (has_ui || ++slider_checks >= 40) {
+					unsigned checks = slider_checks;
+
+					dispatch_source_cancel(slider_timer);
+					dispatch_release(slider_timer);
+					slider_timer = NULL;
+					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+						slider_ready = true;
+						say("hakios: slider: ready after %u checks (ui=%d)\n", checks, has_ui ? 1 : 0);
+						slider_focus(slider_token, false);
+					});
+				}
 			});
+			dispatch_resume(slider_timer);
 		}
 	}
 	notify_register_dispatch("com.hakios.layers", &token, dispatch_get_main_queue(), ^(__unused int t) {

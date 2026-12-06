@@ -51,7 +51,7 @@ build_payload() {
 		[ -s "$f" ] || { echo "run.sh: missing required file: $HERE/$f" >&2; exit 1; }
 	done
 	epoch=$(date +%s)
-	cmdline="rd=md0 hv_wdt_pet=1 loader_return_after=${SECS:-300} epoch=${epoch} cpus=8 gpu=0 touchscreen=1 buttons=1 buttons_swap=1 haptic=0 cpufreq=0 wifi=1 adsp=0 batt_dsp=4 batt_dsp_wait=8 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2"
+	cmdline="rd=md0 hv_wdt_pet=1 loader_return_after=${SECS:-300} epoch=${epoch} cpus=8 gpu=0 touchscreen=1 buttons=1 buttons_swap=1 haptic=4 haptic_tap_ms=9 slider=1 slider_power=1 cpufreq=0 wifi=1 adsp=0 batt_dsp=4 batt_dsp_wait=0 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2"
 	if [ -n "${EXTRA_CMDLINE:-}" ]; then
 		cmdline="$cmdline $EXTRA_CMDLINE"
 	fi

@@ -22,9 +22,9 @@
 | **iOS 26 UI (`SpringBoard` / `backboardd`)** | Работает | `system26-prune.apfs` (`3.05 GiB`), патчи `inject*.c` под `23G90`, `0` крашей `backboardd`, Safari открывается и работает |
 | **Wi-Fi (`WCN7850` / `peach_v2`)** | Работает | `ath12k.o` + `mhi` lease handoff; автоматический bring-up в `oem run` за ~`0.16 с` (`wififw`), iOS 26 `908`-байтный `ASSOCIATE`, прерывание скана при Join, автоподключение через `fw/network`, DHCP (`en0`), проверен трафик в Safari (`2.4 ГГц`) |
 | **SSH и SCP по Wi-Fi** | Работает | `dropbear` + `mksh` (`/hakios/bin/sh`) + `scp`, авторизация только по Ed25519-ключам |
-| **Battery / ADSP (`batt_dsp=4`)** | Работает | `drivers/board/battery_adsp.c` + `drivers/iokit/BoardBattery.cpp`: SM8750 `PAS 36` (`adsp_dtb`) + `PAS 1` (`adsp`, `/fw` из `ADSP_FW`), `SMP2P`, `GLINK` (`IPCRTR`, `adsp_apps`, `PMIC_RTR_ADSP_APPS`), `QRTR`, `GPR`, read-only опрос OPlus PMIC + `ChargerData` (зелёная индикация зарядки в Настройки → Аккумулятор) и чистый перезапуск ADSP при повторном `oem run` |
+| **Battery / ADSP (`batt_dsp=4`)** | Работает | `drivers/board/battery_adsp.c` + `drivers/iokit/BoardBattery.cpp`: SM8750 `PAS 36` (`adsp_dtb`) + `PAS 1` (`adsp`, `/fw` из `ADSP_FW`, 64-битный `pas_load()` за ~`2.3 с` вместо `17.3 с`, `batt_dsp_wait=0` с ожиданием `/fw`, первый опрос на `+5.0 с` после `launchd`), `SMP2P`, `GLINK` (`IPCRTR`, `adsp_apps`, `PMIC_RTR_ADSP_APPS`), `QRTR`, `GPR`, read-only опрос OPlus PMIC + `ChargerData` (зелёная индикация зарядки в Настройки → Аккумулятор) и чистый перезапуск ADSP при повторном `oem run` |
 | **Хаптик (`PMIH010x`, `haptic=4`)** | Работает | `drivers/board/haptic_pmih.inc`: Qualcomm `PMIH010x hv-haptics` по SPMI v7 (`channels 648..650`, `7692 us`, `2400 mV`, `brake ff 3f 1f`, `hakios_spmi_lock()`), воспроизведение `/dev/hakios-haptic` из `HakiosAudio` с короткими кликами (`haptic_tap_ms=9`, 1 мс опрос, смягчённая кривая амплитуды), проверено `104` тапа / `9` вибраций (`0` fault'ов, `15006` чтений SPMI `0 failed`) |
-| **Алерт-слайдер (`AK09970`, `slider=1 slider_power=1`)** | Работает | `drivers/board/slider_ak09970.inc` + `arch/arm64/boot/src/op13_wifi/op13_slider_rpmh.h` (`pm_humu_l1` / `0x40700`, `1800 mV`) + `inject.c` + `inject_sb.c`: 3 положения (Звонок / Без звука / Не беспокоить), нативный HUD в `SpringBoard` (`23G90`) с иконкой луны для DND и системный `DNDModeAssertionService` (`donotdisturbd`) |
+| **Алерт-слайдер (`AK09970`, `slider=1 slider_power=1`)** | Работает | `drivers/board/slider_ak09970.inc` + `arch/arm64/boot/src/op13_wifi/op13_slider_rpmh.h` (`pm_humu_l1` / `0x40700`, `1800 mV`) + `inject.c` + `inject_sb.c`: 3 положения (Звонок / Без звука / Не беспокоить), быстрая готовность UI в `SpringBoard` (`23G90`, `+1.8 с` вместо 20 с таймера), нативный HUD с иконкой луны для DND и системный `DNDModeAssertionService` (`donotdisturbd`) с XPC-ретраями |
 | **Возврат / ребут** | Работает | `loader_return_after` возвращает управление в `xnuloader` с дампом лога (`oem logdump`); `fastboot reboot` (`PSCI_SYSTEM_RESET`) перезагружает в Android |
 
 ### Что осталось портировать
@@ -50,7 +50,7 @@
 | **Камеры (сенсоры / ISP / CAMSS / CCI)** | В донорах сенсоры другие; под OnePlus 13 нужно поднимать с нуля по Android DT |
 | **Датчики (`SSC`: гироскоп, акселерометр, свет/приближение)** | База `ssc.c`/`imu.c` есть для других плат, под SM8750 не адаптирована |
 | **UFS R/W и хранение `/private/var` / DSU на флешке** | Сейчас `/private/var` живёт в RAM-диске (оно даже тянет видос в вк видео в сафари, норм там все по памяти на рам пока что) |
-| **5 ГГц Wi-Fi / доп. CLI-утилиты / USB-C (ADB/PD/DP)** | `5 GHz` сейчас слышит `0` сетей при скане (используется `2.4 GHz`); в SSH только `mksh` + `ps` (без `busybox`/`toybox`); USB в XNU не работает |
+| **5 ГГц Wi-Fi / доп. CLI-утилиты / USB-C (ADB/PD/DP)** | `5 GHz` железо работает (фиксировалось в логах), но из-за принудительного пассивного скана на Peach большинство ТД пропускается и по умолчанию используется `2.4 GHz`; в SSH только `mksh` + `ps` (без `busybox`/`toybox`); USB в XNU не работает |
 
 ---
 
@@ -196,7 +196,7 @@ python3 "$REPO/arch/arm64/boot/mkpayload.py" \
   kernel="$KERNEL_BIN" \
   ramdisk="$IOS/root26-darwin.apfs" \
   wififw="$DODGE_REF/fw-wifi/combined.bin" \
-  --cmdline "rd=md0 hv_wdt_pet=1 loader_return_after=300 epoch=$(date +%s) cpus=8 gpu=0 touchscreen=1 buttons=1 buttons_swap=1 haptic=4 haptic_tap_ms=9 slider=1 slider_power=1 slider_probe=1 cpufreq=0 wifi=1 adsp=0 batt_dsp=4 batt_dsp_wait=8 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2 -v"
+  --cmdline "rd=md0 hv_wdt_pet=1 loader_return_after=300 epoch=$(date +%s) cpus=8 gpu=0 touchscreen=1 buttons=1 buttons_swap=1 haptic=4 haptic_tap_ms=9 slider=1 slider_power=1 slider_probe=1 cpufreq=0 wifi=1 adsp=0 batt_dsp=4 batt_dsp_wait=0 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2 -v"
 
 # 1. В стоковом bootloader (fastboot):
 $FB boot "$REPO/build/dodge-boot.img"

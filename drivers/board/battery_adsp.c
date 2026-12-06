@@ -1129,6 +1129,24 @@ root_file(const char *name, uint64_t *size)
 	return data;
 }
 
+/* Return true once sbin/init has mounted the system root carrying /fw/adsp.mdt. */
+static bool
+root_has_fw(void)
+{
+	char path[96];
+	vnode_t vnode = NULLVP;
+
+	if (rootvnode == NULLVP) {
+		return false;
+	}
+	snprintf(path, sizeof(path), "/%s/adsp.mdt", adsp_fw_dir);
+	if (vnode_lookup(path, 0, &vnode, vfs_context_kernel()) != 0) {
+		return false;
+	}
+	vnode_put(vnode);
+	return true;
+}
+
 static bool from_root;
 
 /*
@@ -1562,20 +1580,60 @@ pas_load(struct pas_image *im)
 		uint32_t at = 0;
 
 		if (!(offset & 7u)) {
-			for (; (uint64_t)at + 8 <= s->memory_size; at += 8) {
+			for (; (uint64_t)at + 8 <= s->file_size; at += 8) {
+				uint64_t value;
+
+				memcpy(&value, file + at, 8);
+				*(volatile uint64_t *)(to + at) = value;
+			}
+			if (at < s->file_size && (uint64_t)at + 8 <= s->memory_size) {
 				uint64_t value = 0;
 
 				for (unsigned j = 0; j < 8 && at + j < s->file_size; j++) {
 					value |= (uint64_t)file[at + j] << (8 * j);
 				}
 				*(volatile uint64_t *)(to + at) = value;
+				at += 8;
+			}
+			for (; (uint64_t)at + 8 <= s->memory_size; at += 8) {
+				*(volatile uint64_t *)(to + at) = 0ULL;
 			}
 		}
 		for (; at < s->memory_size; at++) {
 			to[at] = at < s->file_size ? file[at] : 0;
 		}
 		settle();
-		for (at = 0; at < s->memory_size; at++) {
+		at = 0;
+		if (!(offset & 7u)) {
+			for (; (uint64_t)at + 8 <= s->file_size; at += 8) {
+				uint64_t expected;
+
+				memcpy(&expected, file + at, 8);
+				if (*(volatile uint64_t *)(to + at) != expected) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok && at < s->file_size && (uint64_t)at + 8 <= s->memory_size) {
+				uint64_t expected = 0;
+
+				for (unsigned j = 0; j < 8 && at + j < s->file_size; j++) {
+					expected |= (uint64_t)file[at + j] << (8 * j);
+				}
+				if (*(volatile uint64_t *)(to + at) != expected) {
+					ok = false;
+				} else {
+					at += 8;
+				}
+			}
+			for (; ok && (uint64_t)at + 8 <= s->memory_size; at += 8) {
+				if (*(volatile uint64_t *)(to + at) != 0ULL) {
+					ok = false;
+					break;
+				}
+			}
+		}
+		for (; ok && at < s->memory_size; at++) {
 			if (to[at] != (at < s->file_size ? file[at] : 0)) {
 				ok = false;
 				break;
@@ -3265,6 +3323,9 @@ adsp_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (mode >= 2) {
 		for (unsigned n = 0; n < 300 && rootvnode == NULLVP && !stopping; n++) {
+			sleep_ms(200);
+		}
+		for (unsigned n = 0; n < 50 && !root_has_fw() && !stopping; n++) {
 			sleep_ms(200);
 		}
 	}
