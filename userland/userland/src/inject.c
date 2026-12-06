@@ -826,6 +826,8 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define HID_PAGE_CONSUMER               0x0c
 #define HID_USAGE_CONSUMER_CONTROL      0x01
 #define HID_USAGE_POWER                 0x30    /* the lock button */
+#define HID_PAGE_TELEPHONY              0x0b    /* the alert slider rides this page */
+#define HID_USAGE_RINGER_SWITCH         0x2e
 #define HID_USAGE_MENU                  0x40    /* the home button */
 #define HID_USAGE_VOLUME_UP             0xe9
 #define HID_USAGE_VOLUME_DOWN           0xea
@@ -1622,6 +1624,34 @@ publish_lock_button(bool down)
 static uint32_t buttons_held;           /* one bit for each button (HAKIOS_BUTTON_*) whose press was sent and not its release */
 
 static void
+send_slider(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
+{
+	static const char *const names[] = { "?", "down: ring", "in the middle: silent", "up: ring, Do Not Disturb" };
+	static int token = NOTIFY_TOKEN_INVALID;
+	IOHIDEventRef event;
+
+	if (t->finger < HAKIOS_SLIDER_DOWN || t->finger > HAKIOS_SLIDER_UP) {
+		return;
+	}
+	event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_TELEPHONY, HID_USAGE_RINGER_SWITCH,
+	    t->finger != HAKIOS_SLIDER_MIDDLE, 0);
+	if (event == NULL) {
+		return;
+	}
+	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+	IOHIDVirtualServiceClientDispatchEvent(buttons, event);
+	CFRelease(event);
+	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.hakios.slider", &token) != NOTIFY_STATUS_OK) {
+		token = NOTIFY_TOKEN_INVALID;
+	}
+	if (token != NOTIFY_TOKEN_INVALID) {
+		notify_set_state(token, t->finger);
+		notify_post("com.hakios.slider");
+	}
+	say("hakios: input: the alert slider is %s\n", names[t->finger]);
+}
+
+static void
 send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 {
 	uint32_t usage = t->finger == HAKIOS_BUTTON_LOCK ? HID_USAGE_POWER : t->finger == HAKIOS_BUTTON_HOME ? HID_USAGE_MENU :
@@ -2127,7 +2157,11 @@ input_thread(__unused void *arg)
 			if (count++ < 4) {
 				say("hakios: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
 			}
-			if (t.type > HAKIOS_TOUCH_UP) {
+			if (t.type == HAKIOS_SLIDER) {
+				if (buttons != NULL) {
+					send_slider(buttons, &t);
+				}
+			} else if (t.type > HAKIOS_TOUCH_UP) {
 				if (buttons != NULL) {
 					send_button(buttons, &t);
 				}

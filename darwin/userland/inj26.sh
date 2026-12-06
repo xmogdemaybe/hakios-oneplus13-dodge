@@ -29,7 +29,7 @@ cp -R "$US/src/board" "$O/src/"    # (the headers the libraries share with the k
 #     with PosterBoard a launch angel again (mkimage26.py) it opens, where 16.5's is black
 SB_DEFS=()
 case $BUILD in
-23G90)	SB_ACTIVATION=0x22450fdc0 SB_SETUP=0x224675b68 SB_SNAPSHOT_FORMAT=0x2765d5de4 SB_LONG_PRESS=0x224a23c14 SB_POSTER=0x2242e6d2c ;;
+23G90)	SB_ACTIVATION=0x22450fdc0 SB_SETUP=0x224675b68 SB_SNAPSHOT_FORMAT=0x2765d5de4 SB_LONG_PRESS=0x224a23c14 SB_POSTER=0x2242e6d2c SB_DEFS=(-DSB_RINGER_HUD_ADDR=0x224c4913cUL -DSB_RINGER_HUD_VC_ADDR=0x224c2253cUL) ;;
 24B119)	SB_ACTIVATION=0x2274356b8 SB_SETUP=0x22757d3fc SB_SNAPSHOT_FORMAT=0x2b42c8d38 SB_LONG_PRESS=0x227922350 SB_POSTER=0x2272817c4 SB_DEFS=(-DHAKIOS_IOS27) ;;   # 27.2: the reason at +0x38 now; the hook passes 0 on
 *)	echo "inj26.sh: no SpringBoard addresses for $BUILD: those hooks will be left alone" >&2
 	SB_ACTIVATION='' SB_SETUP='' SB_SNAPSHOT_FORMAT='' SB_LONG_PRESS='' SB_POSTER='' ;;
