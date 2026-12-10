@@ -2,6 +2,9 @@
 
 | Document | What it answers |
 | --- | --- |
+| [dodge-status.md](dodge-status.md) | OnePlus 13 (`dodge`, SM8750 / iOS 26.6.2): port status, GPU/Metal Known Issues, and porting roadmap (Redmi K90, Xiaomi 15 `dada`, `data-a-live`, UFS `LUN0` safety). |
+| [dodge-layout.md](dodge-layout.md) | OnePlus 13 (`dodge`): repository and `$WORKDIR` layout, plus the `GPU/Metal` vs `gpu=0` image/flag matrix. |
+| [dodge-building.md](dodge-building.md) | OnePlus 13 (`dodge`): end-to-end build and boot guide (SteamOS host vs `distrobox`, loader, kernel, `ath12k`, Mesa/Metal, SSH, images, and CI `./run.sh`). |
 | [sapd](../tools/sapd/README.md) | What the on-device SAP signer is for, where its parts come from, how to build it on Linux, put it into the phone's images and check that it works; the App Store catalog's settings. |
 | [layout.md](layout.md) | Where everything is: each directory, and which directory of the kernel's tree it is. |
 | [architecture.md](architecture.md) | How the boot chain, the kernel, the loader and Darwin user space fit together; what is data, what is a driver, what is the same for every device; what is not in the repository. |
