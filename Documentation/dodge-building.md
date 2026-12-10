@@ -9,16 +9,17 @@
 ## Вариант А: Запуск готового артефакта из GitHub Actions (`build-dodge-ios26`)
 
 > [!IMPORTANT]
-> Текущий workflow `.github/workflows/build.yml` и скрипт `darwin/tools/dodge-run.sh` собирают и запускают ветку `common` **только в режиме софт-рендера `gpu=0`** (`system26-prune.apfs`, `SHARE=1`, без `METAL_GALLIUM=1`, `GPU_FW` и без SSH). Для **GPU Adreno 830 + Metal** используйте локальную сборку ниже (Вариант Б).
+> Workflow `.github/workflows/build.yml` по умолчанию собирает режим **GPU / Metal** (`dodge-ios26-23G90-metal`: `system26-prune-metal.apfs`, `METAL_GALLIUM=1`, `GPU_FW`, `SHARE=1`, без SSH-ключей и `fw/network`). Режим софт-рендера **`gpu=0`** (`dodge-ios26-23G90-gpu0`, `system26-prune.apfs`) доступен при ручном запуске `workflow_dispatch` (`gpu_mode=gpu0`).
 
-В артефакте `dodge-ios26-23G90` лежат `dodge-boot.img`, `mach.development.bcm2837`, `root26-darwin.apfs`, `system26-prune.apfs`, `combined.bin`, `mkpayload.py` и `run.sh`.
+В артефакте лежат `dodge-boot.img`, `mach.development.bcm2837`, `root26-darwin.apfs`, `system26-prune-metal.apfs` (или `system26-prune.apfs` для `gpu0`), `combined.bin`, `mkpayload.py` и `run.sh`.
 
 > [!WARNING]
-> Нельзя делать `fastboot stage combined.bin` вместо `payload.bin` перед `oem run`: `xnuloader` ждёт по адресу `0xf0000000` контейнер `XNUP` (`mkpayload.py`), иначе выдаст `no payload at f0000000 (magic 464c457f)` (`0x464c457f` — это заголовок ELF от `combined.bin`). Скрипт `./run.sh` собирает `payload.bin` автоматически.
+> Нельзя делать `fastboot stage combined.bin` вместо `payload.bin` перед `oem run`: `xnuloader` ждёт по адресу `0xf0000000` контейнер `XNUP` (`mkpayload.py`), иначе выдаст `no payload at f0000000 (magic 464c457f)` (`0x464c457f` — это заголовок ELF от `combined.bin`). Скрипт `./run.sh` собирает `payload.bin` автоматически и сам определяет режим по наличию `system26-prune-metal.apfs` (либо принудительно через `--metal` / `--gpu0`).
 
 ```bash
 # Из каталога с распакованным артефактом (fastboot в PATH, рядом или в FASTBOOT=...):
-./run.sh
+./run.sh                 # автовыбор (GPU/Metal при наличии system26-prune-metal.apfs)
+./run.sh --gpu0          # принудительный fallback в софт-рендер (system26-prune.apfs)
 
 # Снять лог после возврата в xnuloader:
 ./run.sh --log ios26_run.log
@@ -30,6 +31,9 @@ fastboot reboot
 ## Вариант Б: Полная локальная сборка с нуля
 
 ### Шаг 0. Подготовка окружения
+
+> [!NOTE]
+> Для полной локальной сборки потребуется **не менее 70 ГБ свободного места на диске** (фактическое дерево с распакованным IPSW, XNU, Mesa 26 и APFS-образами занимает ~64 ГБ).
 
 1. **Клонируйте репозитории в общий каталог (например, `~/ios`):**
    ```bash

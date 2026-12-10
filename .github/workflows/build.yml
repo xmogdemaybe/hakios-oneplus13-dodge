@@ -2,8 +2,16 @@ name: build-dodge-ios26
 
 on:
   workflow_dispatch:
+    inputs:
+      gpu_mode:
+        description: 'GPU build mode (metal: Adreno 830 + Mesa 26.2.5 + HakiosMetal; gpu0: software render fallback)'
+        type: choice
+        default: metal
+        options:
+          - metal
+          - gpu0
   push:
-    branches: [common]
+    branches: [common, feat/gpu-adreno8-metal]
     tags: ['dodge-*']
 
 concurrency:
@@ -23,6 +31,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    env:
+      GPU_MODE: ${{ inputs.gpu_mode || 'metal' }}
     steps:
       - name: Checkout hakios-oneplus13-dodge
         uses: actions/checkout@v4
@@ -176,6 +186,48 @@ jobs:
           rm -rf ../xnu-12377-hakios/BUILD ../xnu-12377-hakios/.git
           df -h .
 
+      - name: Restore Mesa 26 cache
+        id: mesa26-cache
+        if: env.GPU_MODE == 'metal'
+        uses: actions/cache/restore@v4
+        with:
+          path: hakios-xnu-kernel/components/metal/build/mesa26-linux/out
+          key: mesa26-a830-${{ hashFiles('hakios-xnu-kernel/components/metal/tools/mk-mesa26-linux.sh', 'hakios-xnu-kernel/components/metal/tools/mesa26/darwin.patch', 'hakios-xnu-kernel/components/metal/tools/mesa26/a830.patch', 'hakios-xnu-kernel/components/metal/tools/mesa/air/**', 'hakios-xnu-kernel/components/metal/tools/mesa/darwin-drm/**') }}
+
+      - name: Build Mesa 26 (libhakios-air.dylib)
+        if: env.GPU_MODE == 'metal' && steps.mesa26-cache.outputs.cache-hit != 'true'
+        run: |
+          cd hakios-xnu-kernel
+          THEOS="$HOME/theos" DARWIN_SDK="$HOME/sdks/iPhoneOS16.5.sdk" \
+            bash ./components/metal/tools/mk-mesa26-linux.sh
+
+      - name: Save Mesa 26 cache
+        if: env.GPU_MODE == 'metal' && steps.mesa26-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: hakios-xnu-kernel/components/metal/build/mesa26-linux/out
+          key: mesa26-a830-${{ hashFiles('hakios-xnu-kernel/components/metal/tools/mk-mesa26-linux.sh', 'hakios-xnu-kernel/components/metal/tools/mesa26/darwin.patch', 'hakios-xnu-kernel/components/metal/tools/mesa26/a830.patch', 'hakios-xnu-kernel/components/metal/tools/mesa/air/**', 'hakios-xnu-kernel/components/metal/tools/mesa/darwin-drm/**') }}
+
+      - name: Free Mesa 26 build tree and build HakiosMetal
+        if: env.GPU_MODE == 'metal'
+        run: |
+          cd hakios-xnu-kernel
+          rm -rf components/metal/build/mesa26-linux/mesa-26.2.5 \
+            components/metal/build/mesa26-linux/build \
+            components/metal/build/mesa26-linux/venv \
+            components/metal/build/mesa26-linux/mesa-26.2.5.tar.xz \
+            components/metal/build/mesa26-linux/ninja.log
+          THEOS="$HOME/theos" DARWIN_SDK="$HOME/sdks/iPhoneOS16.5.sdk" \
+            bash ./components/metal/tools/mk-metal-linux.sh
+          [ -s components/metal/build/mesa26-linux/out/libhakios-air.dylib ] || { echo "libhakios-air.dylib missing"; exit 1; }
+          [ -s components/metal/build/metal-linux/HakiosMetal.bundle/HakiosMetal ] || { echo "HakiosMetal missing"; exit 1; }
+          for f in gen80000_aqe.fw gen80000_gmu.bin gen80000_sqe.fw gen80000_zap.mbn; do
+            [ -s "$GITHUB_WORKSPACE/hakios_devices_dodge/fw-gpu/$f" ] || { echo "missing fw-gpu/$f"; exit 1; }
+          done
+          ls -lh components/metal/build/mesa26-linux/out/libhakios-air.dylib \
+            components/metal/build/metal-linux/HakiosMetal.bundle/HakiosMetal
+          df -h .
+
       - name: Resolve iOS 26.6.2 (23G90) IPSW URL
         run: |
           python3 -c "
@@ -213,7 +265,7 @@ jobs:
             -o "$GITHUB_WORKSPACE/dist/dodge-boot.img"
           ls -lh "$GITHUB_WORKSPACE/dist/dodge-boot.img"
 
-      - name: Build userland (inj26 + root26-darwin.apfs, SHARE=1) and system26-prune.apfs
+      - name: Build userland (inj26 + root26-darwin.apfs, SHARE=1) and system image
         run: |
           cd hakios-xnu-kernel
           export IOS="$GITHUB_WORKSPACE/ios26"
@@ -221,24 +273,53 @@ jobs:
           export DARWIN_SDK="$HOME/sdks/iPhoneOS16.5.sdk"
           export XNU_CLANG_DIR=/usr/lib/llvm-20/bin
           bash ./darwin/userland/inj26.sh
-          SHARE=1 BOARD=dodge bash ./darwin/userland/root26-darwin.sh
+          if [ "$GPU_MODE" = "metal" ]; then
+            SHARE=1 BOARD=dodge METAL_GALLIUM=1 GPU_FW="$GITHUB_WORKSPACE/hakios_devices_dodge/fw-gpu" \
+              bash ./darwin/userland/root26-darwin.sh
+            T="$IOS/root26-darwin-tree"
+            [ -s "$T/lib/libhakios-air.dylib" ] || { echo "root26-darwin-tree missing lib/libhakios-air.dylib"; exit 1; }
+            [ -s "$T/lib/HakiosMetal.bundle/HakiosMetal" ] || { echo "root26-darwin-tree missing lib/HakiosMetal.bundle/HakiosMetal"; exit 1; }
+            for f in gen80000_aqe.fw gen80000_gmu.bin gen80000_sqe.fw gen80000_zap.mbn; do
+              [ -s "$T/fw/$f" ] || { echo "root26-darwin-tree missing fw/$f"; exit 1; }
+            done
+            [ ! -e "$T/etc/ssh/dropbear_ed25519_host_key" ] || { echo "SHARE=1 leaked dropbear_ed25519_host_key"; exit 1; }
+            [ ! -e "$T/fw/network" ] || { echo "SHARE=1 leaked fw/network"; exit 1; }
+          else
+            SHARE=1 BOARD=dodge bash ./darwin/userland/root26-darwin.sh
+          fi
           mkdir -p "$IOS/dyld-strip"
           ./arch/arm64/tools/pacstrip cache "$IOS/dyld-strip" "$IOS"/dyld/dyld_shared_cache_arm64e{,.[0-9]*}
           python3 ./darwin/tools/fips26.py "$IOS/dyld-strip"
-          LAUNCHDAEMONS="$IOS/jobs26" ADSP_FW="$GITHUB_WORKSPACE/hakios_devices_dodge/fw-audio" \
-            python3 ./darwin/tools/mkimage26.py --prune "$GITHUB_WORKSPACE/dist/system26-prune.apfs"
+          if [ "$GPU_MODE" = "metal" ]; then
+            LAUNCHDAEMONS="$IOS/jobs26" ADSP_FW="$GITHUB_WORKSPACE/hakios_devices_dodge/fw-audio" \
+              python3 ./darwin/tools/mkimage26.py --prune --metal "$GITHUB_WORKSPACE/dist/system26-prune-metal.apfs"
+          else
+            LAUNCHDAEMONS="$IOS/jobs26" ADSP_FW="$GITHUB_WORKSPACE/hakios_devices_dodge/fw-audio" \
+              python3 ./darwin/tools/mkimage26.py --prune "$GITHUB_WORKSPACE/dist/system26-prune.apfs"
+          fi
           cp "$IOS/root26-darwin.apfs" "$GITHUB_WORKSPACE/dist/root26-darwin.apfs"
           cp "$GITHUB_WORKSPACE/hakios_devices_dodge/fw-wifi/combined.bin" "$GITHUB_WORKSPACE/dist/combined.bin"
           cp ./arch/arm64/boot/mkpayload.py "$GITHUB_WORKSPACE/dist/mkpayload.py"
           install -m 0755 ./darwin/tools/dodge-run.sh "$GITHUB_WORKSPACE/dist/run.sh"
           bash -n "$GITHUB_WORKSPACE/dist/run.sh"
-          ( cd "$GITHUB_WORKSPACE/dist" && ./run.sh --payload-only && rm -f payload.bin )
+          (
+            cd "$GITHUB_WORKSPACE/dist"
+            ./run.sh --payload-only
+            if [ "$GPU_MODE" = "metal" ]; then
+              grep -a -q "adreno8=23" payload.bin || { echo "payload.bin missing adreno8=23"; exit 1; }
+              grep -a -q "metal=1" payload.bin || { echo "payload.bin missing metal=1"; exit 1; }
+            else
+              ! grep -a -q "adreno8=23" payload.bin || { echo "gpu0 payload.bin unexpectedly contains adreno8=23"; exit 1; }
+              ! grep -a -q "metal=1" payload.bin || { echo "gpu0 payload.bin unexpectedly contains metal=1"; exit 1; }
+            fi
+            rm -f payload.bin
+          )
           ls -lh "$GITHUB_WORKSPACE/dist/"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dodge-ios26-${{ env.IOS_BUILDID }}
+          name: dodge-ios26-${{ env.IOS_BUILDID }}-${{ env.GPU_MODE }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
