@@ -162,17 +162,48 @@ void hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigne
     uint64_t *lost, uint32_t *refused);
 extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
 bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
-void hakios_gpu_mapped(void);
+bool hakios_gpu_mapped(void);
 /* false: the SMMU's TLB did not say it had forgotten them -- the pages are to stay the GPU's, not go back */
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void *start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 bool hakios_gpu_done(uint32_t fence);
+uint32_t hakios_gpu_irqs(void);
+void hakios_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us);
 uint32_t hakios_gpu_last(void);
+uint32_t hakios_gpu_retired(void);
+uint32_t hakios_gpu_context_depth(void);
+void hakios_gpu_speed(uint32_t *mhz, uint32_t *changes);
 void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 void hakios_gpu_report(const char *why);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
+
+struct hakios_gpu_backend {
+	bool (*ready)(void);
+	bool (*parameter)(uint32_t which, uint64_t *value);
+	uint64_t (*address)(uint64_t size);
+	void (*address_free)(uint64_t address, uint64_t size);
+	void (*space)(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes,
+	    unsigned *most, uint64_t *lost, uint32_t *refused);
+	bool (*map)(uint64_t address, uint64_t phys, bool read_only);
+	bool (*mapped)(void);
+	bool (*unmap)(uint64_t address, uint64_t size);
+	void (*to_memory)(void *start, uint64_t size);
+	uint32_t (*submit)(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+	bool (*done)(uint32_t fence);
+	uint32_t (*irqs)(void);
+	void (*pause)(uint32_t seen, uint32_t poll_us, uint32_t longest_us);
+	uint32_t (*last)(void);
+	uint32_t (*retired)(void);
+	uint32_t (*context_depth)(void);
+	void (*speed)(uint32_t *mhz, uint32_t *changes);
+	void (*worked)(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+	void (*report)(const char *why);
+	bool (*recover)(void);
+	void (*stop)(void);
+};
+void hakios_gpu_register_backend(const struct hakios_gpu_backend *backend);
 #endif
 
 #endif /* _SYS_HAKIOS_INPUT_H_ */

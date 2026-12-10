@@ -518,6 +518,8 @@ done:
 
 static struct s39_obj last[10];
 static unsigned active;
+static volatile bool s39_leaving;
+static volatile bool s39_busy;
 
 static void
 release_all(void)
@@ -679,14 +681,22 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 	}
 
 	uint64_t last_report_us = now_us(), recover_until_us = 0;
-	for (unsigned tick = 0;; tick++) {
+	unsigned irq_zero_empty = 0;
+	for (unsigned tick = 0; !__atomic_load_n(&s39_leaving, __ATOMIC_SEQ_CST); tick++) {
 		uint64_t t_now = now_us();
 		if (active && t_now >= recover_until_us && (t_now - last_report_us) > 500000ULL) {
 			recover_until_us = t_now + 2000000ULL;
 			s39_recover(h);
 			last_report_us = now_us();
+			irq_zero_empty = 0;
 		}
 		if (!s39_get(h, 162) || tick % 20 == 0) {
+			__atomic_store_n(&s39_busy, true, __ATOMIC_SEQ_CST);
+			if (__atomic_load_n(&s39_leaving, __ATOMIC_SEQ_CST)) {
+				__atomic_store_n(&s39_busy, false, __ATOMIC_SEQ_CST);
+				break;
+			}
+			bool irq_low = !s39_get(h, 162);
 			rc = s39_read(h);
 			while (1) {
 				if (rc < 0) {
@@ -695,6 +705,7 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 						recover_until_us = now_us() + 2000000ULL;
 						s39_recover(h);
 						last_report_us = now_us();
+						irq_zero_empty = 0;
 						rc = 0;
 						continue;
 					}
@@ -709,6 +720,7 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 							bad++;
 							release_all();
 						} else {
+							irq_zero_empty = 0;
 							for (unsigned i = 0; i < 10; i++) {
 								if (mask & (1u << i)) {
 									unsigned nx = (uint32_t)point[i].x * 65535 / fw_max_x;
@@ -732,6 +744,18 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 						release_all();
 						s39_recover(h);
 						last_report_us = now_us();
+						irq_zero_empty = 0;
+					} else if (rc == 0) {
+						if (irq_low) {
+							if (++irq_zero_empty >= 25 && now_us() >= recover_until_us) {
+								irq_zero_empty = 0;
+								recover_until_us = now_us() + 2000000ULL;
+								s39_recover(h);
+								last_report_us = now_us();
+							}
+						} else {
+							irq_zero_empty = 0;
+						}
 					} else if (rc == 0x12) {
 						delta_frames++;
 						int n = (int)h->length / 2;
@@ -764,6 +788,9 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 				}
 				rc = s39_read(h);
 			}
+			__atomic_store_n(&s39_busy, false, __ATOMIC_SEQ_CST);
+		} else {
+			irq_zero_empty = 0;
 		}
 		if (tick % 2000 == 0) {
 			printf("s3910: t=%u.%03us reports=%u bad=%u active=%#x irq=%u\n",
@@ -782,6 +809,18 @@ failed:
 	printf("s3910: stopped rc=%d header=%02x %02x %02x %02x\n", rc,
 	    h->header[0], h->header[1], h->header[2], h->header[3]);
 	thread_terminate(current_thread());
+}
+
+void
+hakios_synaptics_quiesce(void)
+{
+	__atomic_store_n(&s39_leaving, true, __ATOMIC_SEQ_CST);
+	for (unsigned i = 0; i < 50 && __atomic_load_n(&s39_busy, __ATOMIC_SEQ_CST); i++) {
+		delay(1000);
+	}
+	if (hw.gpio != 0) {
+		s39_set(&hw, 161, 0);
+	}
 }
 
 void

@@ -22,6 +22,7 @@ sed_inplace() {
 	if [ "$(uname -s)" = Darwin ]; then sed -i '' "$@"; else sed -i "$@"; fi
 }
 T=$IOS/root26-darwin-tree
+SSH_OBJ=${SSH_OBJ:-$IOS/obj-ssh}
 JOBS=${JOBS-"
 	com.apple.notifyd com.apple.cfprefsd.xpc.daemon com.apple.cfprefsd.xpc.daemon.system com.apple.logd
 	com.apple.syslogd com.apple.distnoted.xpc.daemon com.apple.diagnosticd com.apple.fseventsd
@@ -120,11 +121,21 @@ cp "$OBJ/record_test" "$T/bin/record_test"
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
 for p in dropbear scp sh; do
-	[ -f "$OBJ/$p" ] && cp "$OBJ/$p" "$T/bin/$p"
+	if [ -f "$SSH_OBJ/$p" ]; then
+		cp "$SSH_OBJ/$p" "$T/bin/$p"
+	elif [ -f "$OBJ/$p" ]; then
+		cp "$OBJ/$p" "$T/bin/$p"
+	fi
 done
-if [ -z "$SHARE" ] && [ -d "$OBJ/ssh-keys" ] && [ -f "$T/bin/dropbear" ]; then
+SSH_KEYS_DIR=
+if [ -d "$SSH_OBJ/ssh-keys" ]; then
+	SSH_KEYS_DIR="$SSH_OBJ/ssh-keys"
+elif [ -d "$OBJ/ssh-keys" ]; then
+	SSH_KEYS_DIR="$OBJ/ssh-keys"
+fi
+if [ -z "$SHARE" ] && [ -n "$SSH_KEYS_DIR" ] && [ -f "$T/bin/dropbear" ]; then
 	mkdir -p "$T/etc/ssh"
-	cp "$OBJ/ssh-keys/authorized_keys" "$OBJ/ssh-keys/dropbear_ed25519_host_key" "$T/etc/ssh/"
+	cp "$SSH_KEYS_DIR/authorized_keys" "$SSH_KEYS_DIR/dropbear_ed25519_host_key" "$T/etc/ssh/"
 	chmod 700 "$T/etc/ssh"
 	chmod 600 "$T/etc/ssh/"*
 	echo "  ssh: the server, its shell and this machine's keys"
@@ -244,14 +255,28 @@ if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 else
 	echo "root26-darwin.sh: no phone's firmware in the image (board: ${BOARD:-none}; firmware/BOARD/fw/): no GPU, no Wi-Fi" >&2
 fi
+if [ -n "${GPU_FW:-}" ] && [ -d "$GPU_FW" ]; then
+	mkdir -p "$T/fw"
+	cp "$GPU_FW"/* "$T/fw/"
+	PLAIN=(--plain fw)
+	echo "  GPU firmware ($GPU_FW): $(find "$GPU_FW" -maxdepth 1 -type f | wc -l) files"
+fi
 # the audio server's output device (inj26.sh): arm64e, in place of 16.5's arm64 one, which the audio server cannot load;
 # the system image links /System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver to it (mkimage26.py)
 mkdir -p "$T/lib/HakiosAudio.driver"
 cp "$OBJ/HakiosAudio" "$T/lib/HakiosAudio.driver/HakiosAudio"
 cp "$RN/../components/audio/audio_plugin.plist" "$T/lib/HakiosAudio.driver/Info.plist"
-# the Metal plug-in (darwin/userland/metal.sh), when it has been built: Metal opens it with boot-arg metal=1 through the
-# system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
-if [ -f "$OBJ/HakiosMetal" ]; then
+# the Metal plug-in (components/metal Gallium/AIR or darwin/userland/metal.sh), when built: Metal opens it
+# with boot-arg metal=1 through the system image's /System/Library/Extensions/HakiosMetal.bundle (mkimage26.py)
+METAL_BUNDLE_DIR=${METAL_BUNDLE_DIR:-$IOS_REPO/components/metal/build/metal-linux/HakiosMetal.bundle}
+METAL_AIR_LIB=${METAL_AIR_LIB:-$IOS_REPO/components/metal/build/mesa26-linux/out/libhakios-air.dylib}
+if [ "${METAL_GALLIUM:-0}" = "1" ] && [ -f "$METAL_BUNDLE_DIR/HakiosMetal" ] && [ -f "$METAL_AIR_LIB" ]; then
+	mkdir -p "$T/lib/HakiosMetal.bundle"
+	cp "$METAL_BUNDLE_DIR/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
+	cp "$METAL_BUNDLE_DIR/Info.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
+	cp "$METAL_AIR_LIB" "$T/lib/libhakios-air.dylib"
+	echo "  the Metal driver (Gallium/AIR): lib/HakiosMetal.bundle + lib/libhakios-air.dylib"
+elif [ -f "$OBJ/HakiosMetal" ]; then
 	mkdir -p "$T/lib/HakiosMetal.bundle"
 	cp "$OBJ/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
 	cp "$IOS_REPO/components/metal/plugin/plugin/HakiosMetal.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
@@ -623,6 +648,10 @@ fi
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
 { echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+if grep -q 'dropbear' "$T/etc/rc.jobs" && [ ! -f "$T/bin/dropbear" ]; then
+	echo "root26-darwin.sh: error: rc.jobs references dropbear, but $T/bin/dropbear is missing (run darwin/userland/ssh.sh)" >&2
+	exit 1
+fi
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

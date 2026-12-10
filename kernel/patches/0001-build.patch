@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -108,6 +108,65 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -108,6 +108,81 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c         optional config_cpu_counters
@@ -115,6 +115,22 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/board/ddr.c	standard
 +bsd/dev/board/bench.c	standard
 +bsd/dev/board/adreno.c	standard
++bsd/dev/board/adreno8/adreno8.c	standard
++bsd/dev/board/adreno8/adreno8_bo.c	standard
++bsd/dev/board/adreno8/adreno8_clock.c	standard
++bsd/dev/board/adreno8/adreno8_context.c	standard
++bsd/dev/board/adreno8/adreno8_cx.c	standard
++bsd/dev/board/adreno8/adreno8_dispatch.c	standard
++bsd/dev/board/adreno8/adreno8_gmu.c	standard
++bsd/dev/board/adreno8/adreno8_gpu.c	standard
++bsd/dev/board/adreno8/adreno8_hfi.c	standard
++bsd/dev/board/adreno8/adreno8_hwsched.c	standard
++bsd/dev/board/adreno8/adreno8_memory.c	standard
++bsd/dev/board/adreno8/adreno8_rpmh.c	standard
++bsd/dev/board/adreno8/adreno8_secure.c	standard
++bsd/dev/board/adreno8/adreno8_smmu.c	standard
++bsd/dev/board/adreno8/adreno8_translation.c	standard
++bsd/dev/board/adreno8/adreno8_zap.c	standard
 +bsd/dev/board/audio.c	standard
 +bsd/dev/board/virtio_sound.c	standard
 +bsd/dev/board/speaker.c	standard
@@ -148,7 +164,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/libkern/crc32.c			standard
  bsd/libkern/random.c			standard
-@@ -155,6 +214,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +230,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -168,7 +184,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -380,6 +452,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -380,6 +468,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -176,7 +192,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -403,6 +476,7 @@ bsd/kern/kern_debug.c			standard
+@@ -403,6 +492,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard

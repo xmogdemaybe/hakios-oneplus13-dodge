@@ -760,3 +760,16 @@ diff --git a/src/gallium/drivers/softpipe/sp_image.c b/src/gallium/drivers/softp
                           sdata, 0,
                           data_ptr, stride,
                           s_coord, t_coord, 1, 1);
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1389,7 +1389,8 @@
+         GPUId(chip_id=0x44050001, name="Adreno (TM) 830"), # KGSL
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+-        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1],
++        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1,
++         GPUProps(has_early_preamble = False, has_fs_tex_prefetch = False)],
+         num_ccu = 6,
+         num_slices = 3,
+         tile_align_w = 96,

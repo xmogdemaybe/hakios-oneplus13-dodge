@@ -33,7 +33,7 @@ done
 mkdir -p "$B/out"
 cd "$B"
 
-PATCH_SUM=$(sha256sum "$ROOT/tools/mesa26/darwin.patch" | cut -d' ' -f1)
+PATCH_SUM=$(cat "$ROOT/tools/mesa26/darwin.patch" "$ROOT/tools/mesa26/a830.patch" | sha256sum | cut -d' ' -f1)
 if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patch 2>/dev/null)" != "$PATCH_SUM" ]; then
 	if [ ! -f mesa-$VERSION.tar.xz ]; then
 		if [ -f "$ROOT/build/mesa-host/mesa-$VERSION.tar.xz" ]; then
@@ -46,6 +46,7 @@ if [ ! -d mesa-$VERSION ] || [ "$(cat mesa-$VERSION/.hakios-patch 2>/dev/null)" 
 	rm -rf mesa-$VERSION build
 	tar xJf mesa-$VERSION.tar.xz
 	patch -s -p1 -d mesa-$VERSION < "$ROOT/tools/mesa26/darwin.patch"
+	patch -s -p1 -d mesa-$VERSION < "$ROOT/tools/mesa26/a830.patch"
 	echo "$PATCH_SUM" > mesa-$VERSION/.hakios-patch
 fi
 rm -rf mesa-$VERSION/src/darwin-drm mesa-$VERSION/src/compiler/air
@@ -53,7 +54,7 @@ cp -r "$ROOT/tools/mesa/darwin-drm" mesa-$VERSION/src/darwin-drm
 cp -r "$ROOT/tools/mesa/air" mesa-$VERSION/src/compiler/air
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
-	venv/bin/pip -q install meson mako pyyaml packaging
+	venv/bin/pip -q install meson mako pyyaml packaging ninja
 fi
 export PATH=$B/venv/bin:$PATH
 

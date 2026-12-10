@@ -60,13 +60,18 @@ void hakios_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsi
     uint64_t * lost, uint32_t * refused);
 extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
 bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
-void hakios_gpu_mapped(void);
+bool hakios_gpu_mapped(void);
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
+uint32_t hakios_gpu_irqs(void);
+void hakios_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us);
 uint32_t hakios_gpu_last(void);
+uint32_t hakios_gpu_retired(void);
+uint32_t hakios_gpu_context_depth(void);
+void hakios_gpu_speed(uint32_t * mhz, uint32_t * changes);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
 void hakios_gpu_ib(uint64_t ib[2]);
@@ -74,6 +79,7 @@ static void gpuSayWhose(void);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
 
+bool HakiosGPUStartChecked(void);
 void HakiosGPUStart(void);
 void HakiosGPUStop(void);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
@@ -246,11 +252,13 @@ gpuRefusalSaid(void)
                                                  * "drawn" mark only, not to be pushed out of the cache here (the plugin does) */
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+#define GPU_ASK_LONGEST_US      5000            /* when sleeping on the GMU's IRQ: wake after this long anyway */
 #define GPU_PUSH_AGAIN_MS       16              /* a surface is pushed out of the cache again for a submission this long after the last (4 ms was 8 MB a submission, 2.4 GB/s on the home screen; 100 ms left a writer that does not say so stale for a tenth of a second, black or old blocks that flicker: one frame) */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+static bool gGPUCoherent;                       /* boot-arg gpu_coherent=1: A830 snoops CPU caches */
 /*
  * boot-arg gpu_fair_ms=N: the GPU has one ring and no preemption, so a program that hands it frame after frame (the wallpaper's
  * 40-55 ms ones, widgets) has the window server's frames wait behind all of them. Every program but the window server
@@ -278,10 +286,18 @@ static struct {
 static bool
 gpuWait(uint32_t fence, uint64_t milliseconds)
 {
-	uint64_t began = mach_absolute_time(), patience;
+	uint64_t began = mach_absolute_time(), stallBegan = began, patience;
+	uint32_t lastRetired = hakios_gpu_retired();
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
 	for (bool waited = false;; waited = true) {
+		uint32_t seen = hakios_gpu_irqs();
+		uint32_t retired = hakios_gpu_retired();
+
+		if (retired != lastRetired) {
+			stallBegan = mach_absolute_time();
+			lastRetired = retired;
+		}
 		if (hakios_gpu_done(fence)) {
 			if (waited) {
 				gGPUStat.waits++;
@@ -289,12 +305,15 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 			}
 			return true;
 		}
-		if (mach_absolute_time() - began >= patience || gGPUReported) {
+		if (mach_absolute_time() - stallBegan >= patience || gGPUReported) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
 		IOLockUnlock(gGPULock);
-		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
+		hakios_gpu_pause(seen, GPU_ASK_AGAIN_US, GPU_ASK_LONGEST_US);
 		IOLockLock(gGPULock);
+	}
+	if (hakios_gpu_done(fence)) {
+		return true;
 	}
 	/*
 	 * A wait of a second or more that came to nothing: the core has stopped answering. What it
@@ -306,6 +325,9 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	 */
 	if (milliseconds >= 1000 && !gGPUReported) {
 		hakios_gpu_report("no answer");
+		if (hakios_gpu_done(fence)) {
+			return true;
+		}
 		gpuSayWhose();
 		gGPUReported = !hakios_gpu_recover();
 	}
@@ -435,14 +457,15 @@ HakiosGPU::start(IOService * provider)
 	return true;
 }
 
-void
-HakiosGPUStart(void)
+bool
+HakiosGPUStartChecked(void)
 {
 	IOService * provider = IOService::getPlatform();
 	HakiosGPU * gpu;
-	uint32_t cached = 0;
+	uint32_t cached = 0, coherent = 0;
 
 	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
+	gGPUCoherent = PE_parse_boot_argn("gpu_coherent", &coherent, sizeof(coherent)) && coherent != 0;
 	(void)PE_parse_boot_argn("gpu_fair_ms", &gGPUFairMs, sizeof(gGPUFairMs));
 	hakios_cputop_start();                         /* (boot-arg cputop=S: who the CPUs work for; bsd/dev/board/cputop.c) */
 	gGPUFairMs = MIN(gGPUFairMs, 500u);             /* (a wait of a second is taken for a GPU that has stopped: gpuWait) */
@@ -451,13 +474,21 @@ HakiosGPUStart(void)
 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
 		OSSafeReleaseNULL(gpu);
 		IOLog("HakiosGPU: cannot create the service\n");
-		return;
+		return false;
 	}
-	if (!gpu->start(provider)) {
+	bool started = gpu->start(provider);
+	if (!started) {
 		gpu->detach(provider);
 		IOLog("HakiosGPU: the service did not start\n");
 	}
 	gpu->release();
+	return started;
+}
+
+void
+HakiosGPUStart(void)
+{
+	(void)HakiosGPUStartChecked();
 }
 
 /* The run is ending (board/adreno.c): nobody is in the middle of anything when the GPU goes. */
@@ -1121,7 +1152,9 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 
 		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
 	}
-	hakios_gpu_mapped();
+	if (mapped) {
+		mapped = hakios_gpu_mapped();
+	}
 	if (!mapped) {
 		(void)hakios_gpu_unmap(b->address, size);
 		hakios_gpu_address_free(b->address, size);
@@ -1710,6 +1743,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	IOLockLock(gGPULock);
 	/*
+	 * The A830's queue holds hakios_gpu_context_depth() submissions ahead of the GPU. With that many
+	 * outstanding, the backend would wait for the oldest with this lock held; gpuWait() lets go meanwhile.
+	 */
+	for (uint32_t depth = hakios_gpu_context_depth(), last; depth != 0 && !gGPUReported && hakios_gpu_ready() &&
+	    (last = hakios_gpu_last()) >= depth && !hakios_gpu_done(last - depth + 1);) {
+		if (!gpuWait(last - depth + 1, GPU_PATIENCE_MS)) {
+			break;
+		}
+	}
+	/*
 	 * A surface this submission draws into that the display's driver is copying to the panel right now: waited for, the
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
 	 * submission goes on all the same, as before.
@@ -1781,12 +1824,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				}
 				b->seed = s->snapshotSeed;
 				b->pushed = began;
-			} else if (seed == b->seed && !b->seen && began - b->pushed < again) {
+			} else if (seed == b->seed && (gGPUCoherent ? b->pushed != 0 : (!b->seen && began - b->pushed < again))) {
 				continue;
 			} else {
 				b->seed = seed;
 				b->pushed = began;
 			}
+		} else if (gGPUCoherent) {
+			continue;
 		} else if (b->client) {
 			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
 			for (uint64_t offset = 0; offset < b->size;) {
@@ -1947,6 +1992,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			IOLog("HakiosGPU: %llu submissions waited for their program's last first (gpu_fair_ms=%u), %llu us each\n",
 			    gGPUFairWaits, gGPUFairMs, gGPUFairWaits ? waited / 1000 / gGPUFairWaits : 0);
 			gGPUFairWaits = gGPUFairWaited = 0;
+		}
+		uint32_t mhz = 0, changes = 0;
+		hakios_gpu_speed(&mhz, &changes);
+		if (mhz != 0) {
+			IOLog("HakiosGPU: GPU at %u MHz, %u speed changes since it started\n", mhz, changes);
 		}
 		if (gpu_va != 0) {
 			/*

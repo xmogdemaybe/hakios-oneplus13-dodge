@@ -447,6 +447,7 @@ struct rwa_draw {
 	unsigned fill_mode;
 	unsigned depth_clamp;
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+	float blend_color[4];
 };
 
 /*
@@ -540,6 +541,10 @@ _Static_assert((int)MTLColorWriteMaskNone == 0 && (int)MTLColorWriteMaskAlpha ==
 		   (int)MTLColorWriteMaskRed == 8 && (int)MTLColorWriteMaskAll == 0xf,
 	       "MTLColorWriteMask's bits are not the reverse of Gallium's colormask, which "
 	       "is what air_metal.c's table is");
+_Static_assert((int)MTLTextureSwizzleZero == 0 && (int)MTLTextureSwizzleOne == 1 &&
+		   (int)MTLTextureSwizzleRed == 2 && (int)MTLTextureSwizzleGreen == 3 &&
+		   (int)MTLTextureSwizzleBlue == 4 && (int)MTLTextureSwizzleAlpha == 5,
+	       "MTLTextureSwizzle values do not match air_metal.c's swizzle table");
 
 /*
  * AND THE SHAPE OF THE TWO STRUCTS THIS FILE TYPES OUT BY HAND, which is the bug this
@@ -712,6 +717,7 @@ static struct {
 					      size_t);
 	void (*compute_destroy)(struct rwa_compute *);
 	struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, char *, size_t);
+	void (*texture_set_swizzle)(struct rwa_texture *, unsigned, unsigned, unsigned, unsigned);
 	struct rwa_texture *(*texture_create)(struct rwa_device *,
 					      const struct rwa_texture_shape *, char *, size_t);
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -802,6 +808,7 @@ mesa_available(void)
 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
 	*(void **)&mesa.texture_view = dlsym(mesa.handle, "rwa_texture_view");
+	*(void **)&mesa.texture_set_swizzle = dlsym(mesa.handle, "rwa_texture_set_swizzle");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
@@ -1139,6 +1146,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 &&
 	struct MTLTargetDeviceArch _target;     /* answered by pointer; see -targetDeviceInfo */
 	char _targetName[96];               /* the bytes _target.name points at, inside the object */
 	id _architecture;                   /* Darwin 26: -targetDeviceArchitecture's object, made once */
+	NSMutableDictionary *_renderCache;  /* compiled render pipelines keyed by bitcode, constants, links and shape */
+	NSMutableDictionary *_copiedSurfaceCache; /* shared CPU-copy textures keyed by IOSurface, plane, format and size */
+	NSMutableArray *_copiedSurfaceOrder;      /* bounded FIFO/LRU keys for _copiedSurfaceCache */
 }
 /* Not part of any Metal protocol: how this driver's own objects reach the compiler. */
 - (struct rwa_device *)mesaDevice;
@@ -1492,6 +1502,7 @@ rw_bisect_within(void)
 	/* the encoder's raster state at the draw (rwa_draw.cull_mode and after) */
 	unsigned cullMode, winding, fillMode, depthClamp;
 	float depthBias[3];
+	float blendColor[4];
 	unsigned threadgroupBytes[32];  /* -setThreadgroupMemoryLength:atIndex:, by index */
 	/* a blit (HakiosMetalBlitEncoder): which kind, from what to what, where */
 	unsigned blit;
@@ -1504,6 +1515,7 @@ rw_bisect_within(void)
 @end
 
 @interface HakiosMetalTexture : _MTLResource {
+@public
 	HakiosMetalDevice *_owner;
 	struct rwa_texture *_texture;
 	struct rwa_texture_shape _shape;
@@ -1514,9 +1526,10 @@ rw_bisect_within(void)
 	/* ... or of part of a buffer (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]) */
 	id _copiedFromBuffer;
 	NSUInteger _bufferOffset, _bufferRow;
-	uint64_t _copiedAt, _copiedHash;
+	uint64_t _copiedAt, _copiedHash, _copiedBufferEpoch;
 	unsigned _copiedStable;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
+	MTLTextureSwizzleChannels _swizzle;
 }
 - (void)copyFromSurface:(IOSurfaceRef)surface;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
@@ -1585,7 +1598,9 @@ rw_bisect_within(void)
 	unsigned _callerEpoch;    /* ... and the command buffer that last looked */
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
+- (const void *)hakiosCallerBytes;
 - (void)followCallerBytes:(const void *)bytes;
+- (void)mirrorBackToCallerBytes:(NSUInteger)offset length:(NSUInteger)length;
 - (instancetype)initWithDevice:(HakiosMetalDevice *)device
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
@@ -1724,6 +1739,203 @@ rw_register_linked(id linked, NSData *stage_air, NSString *label)
 	return count > 0 ? registered : nil;
 }
 
+/*
+ * Tight linear-block layout for ImageIO/QuartzCore (-newTextureLayoutWithDescriptor: and
+ * -newTextureWithBytesNoCopy:): each level of each slice in rows of whole texel blocks
+ * packed tight. Watermark {0, 0} matches a plain ATX image so every process reads it.
+ */
+struct rw_block {
+	unsigned width, height, bytes;
+};
+
+static BOOL
+rw_format_block(NSUInteger format, struct rw_block *b)
+{
+	static const unsigned char astc[15][2] = {
+		{ 4, 4 }, { 5, 4 }, { 5, 5 }, { 6, 5 }, { 6, 6 }, { 0, 0 }, { 8, 5 }, { 8, 6 },
+		{ 8, 8 }, { 10, 5 }, { 10, 6 }, { 10, 8 }, { 10, 10 }, { 12, 10 }, { 12, 12 },
+	};
+	static const NSUInteger astc_base[3] = { 186, 204, 222 };
+
+	for (unsigned i = 0; i < 3; i++) {
+		if (format >= astc_base[i] && format < astc_base[i] + 15 &&
+		    astc[format - astc_base[i]][0] != 0) {
+			*b = (struct rw_block){ astc[format - astc_base[i]][0],
+						astc[format - astc_base[i]][1], 16 };
+			return YES;
+		}
+	}
+	*b = (struct rw_block){ 1, 1, 0 };
+	switch (format) {
+	case 1: case 10: case 11: case 12: case 13: case 14:
+		b->bytes = 1; break;
+	case 20: case 22: case 23: case 24: case 25: case 30: case 31: case 32: case 33: case 34:
+	case 40: case 41: case 42: case 43:
+		b->bytes = 2; break;
+	case 53: case 54: case 55: case 60: case 62: case 63: case 64: case 65: case 70: case 71:
+	case 72: case 73: case 74: case 80: case 81: case 90: case 91: case 92: case 93: case 94:
+		b->bytes = 4; break;
+	case 103: case 104: case 105: case 110: case 112: case 113: case 114: case 115:
+		b->bytes = 8; break;
+	case 123: case 124: case 125:
+		b->bytes = 16; break;
+	case 170: case 172: case 180: case 181: case 182: case 183:
+		*b = (struct rw_block){ 4, 4, 8 }; break;
+	case 174: case 176: case 178: case 179:
+		*b = (struct rw_block){ 4, 4, 16 }; break;
+	default:
+		break;
+	}
+	return b->bytes != 0;
+}
+
+@interface HakiosMetalTextureLayout : NSObject {
+@public
+	struct rw_block _block;
+	NSUInteger _width, _height, _depth, _levels, _slices, _size;
+}
+@end
+
+static NSUInteger rw_layout_extent(NSUInteger n, NSUInteger level) { return n >> level ? n >> level : 1; }
+
+static NSUInteger
+rw_layout_row_bytes(const HakiosMetalTextureLayout *l, NSUInteger level)
+{
+	return (rw_layout_extent(l->_width, level) + l->_block.width - 1) / l->_block.width * l->_block.bytes;
+}
+
+static NSUInteger
+rw_layout_image_bytes(const HakiosMetalTextureLayout *l, NSUInteger level)
+{
+	return rw_layout_row_bytes(l, level) *
+	       ((rw_layout_extent(l->_height, level) + l->_block.height - 1) / l->_block.height);
+}
+
+static NSUInteger
+rw_layout_offset(const HakiosMetalTextureLayout *l, NSUInteger slice, NSUInteger level)
+{
+	NSUInteger slice_bytes = 0, at = 0;
+
+	for (NSUInteger k = 0; k < l->_levels; k++) {
+		NSUInteger bytes = rw_layout_image_bytes(l, k) * rw_layout_extent(l->_depth, k);
+
+		slice_bytes += bytes;
+		at += k < level ? bytes : 0;
+	}
+	return slice * slice_bytes + at;
+}
+
+static BOOL
+rw_layout_copy(const HakiosMetalTextureLayout *l, uint8_t *memory, uint8_t *linear, NSUInteger row,
+	       NSUInteger image, NSUInteger slice, NSUInteger level, MTLRegion r, BOOL to_memory)
+{
+	const struct rw_block *b = &l->_block;
+	NSUInteger row_bytes = rw_layout_row_bytes(l, level), image_bytes = rw_layout_image_bytes(l, level);
+	NSUInteger x = r.origin.x / b->width * b->bytes, y = r.origin.y / b->height;
+	NSUInteger bytes = (r.size.width + b->width - 1) / b->width * b->bytes;
+	NSUInteger rows = (r.size.height + b->height - 1) / b->height;
+
+	if (memory == NULL || linear == NULL || slice >= l->_slices || level >= l->_levels ||
+	    r.origin.x % b->width || r.origin.y % b->height || x + bytes > row_bytes ||
+	    (y + rows) * row_bytes > image_bytes ||
+	    r.origin.z + r.size.depth > rw_layout_extent(l->_depth, level)) {
+		return NO;
+	}
+	uint8_t *base = memory + rw_layout_offset(l, slice, level);
+	for (NSUInteger z = 0; z < r.size.depth; z++) {
+		for (NSUInteger k = 0; k < rows; k++) {
+			uint8_t *m = base + (r.origin.z + z) * image_bytes + (y + k) * row_bytes + x;
+			uint8_t *s = linear + z * image + k * row;
+
+			memcpy(to_memory ? m : s, to_memory ? s : m, bytes);
+		}
+	}
+	return YES;
+}
+
+static HakiosMetalTextureLayout *
+rw_texture_layout_new(MTLTextureDescriptor *d)
+{
+	struct rw_block block;
+	NSUInteger type = [d textureType];
+
+	if (d == nil || [d sampleCount] > 1 || !rw_format_block([d pixelFormat], &block) || [d width] == 0) {
+		return nil;
+	}
+	HakiosMetalTextureLayout *l = [HakiosMetalTextureLayout new];
+	l->_block = block;
+	l->_width = [d width];
+	l->_height = [d height] ? [d height] : 1;
+	l->_depth = type == MTLTextureType3D && [d depth] ? [d depth] : 1;
+	l->_levels = [d mipmapLevelCount] ? [d mipmapLevelCount] : 1;
+	l->_slices = ([d arrayLength] ? [d arrayLength] : 1) *
+		     (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray ? 6 : 1);
+	l->_size = rw_layout_offset(l, l->_slices, 0);
+	return l;
+}
+
+struct rw_watermark { uint64_t a, b; };
+
+@implementation HakiosMetalTextureLayout
+- (NSUInteger)size { return _size; }
+- (NSUInteger)alignment { return 256; }
+- (MTLSize)copyGranularity { return MTLSizeMake(_block.width, _block.height, 1); }
+- (struct rw_watermark)watermark { return (struct rw_watermark){ 0, 0 }; }
+- (void)initializeTextureMemory:(void *)memory { if (memory != NULL) memset(memory, 0, _size); }
+- (void)finalizeTextureMemory:(void *)memory { (void)memory; }
+
+- (void)copyFromLinearBytes:(const void *)bytes
+	       linearOffset:(NSUInteger)offset
+	  linearBytesPerRow:(NSUInteger)row
+	linearBytesPerImage:(NSUInteger)image
+	    toTextureMemory:(void *)memory
+	       textureSlice:(NSUInteger)slice
+	       textureLevel:(NSUInteger)level
+	      textureRegion:(MTLRegion)region
+{
+	if (!rw_layout_copy(self, memory, bytes ? (uint8_t *)bytes + offset : NULL, row, image,
+			    slice, level, region, YES)) {
+		RW_ONCE("hakiosmetal: texture layout: copy into texture memory outside level refused\n");
+	}
+}
+
+- (void)copyFromTextureMemory:(const void *)memory
+		 textureSlice:(NSUInteger)slice
+		 textureLevel:(NSUInteger)level
+		textureRegion:(MTLRegion)region
+		toLinearBytes:(void *)bytes
+		 linearOffset:(NSUInteger)offset
+	    linearBytesPerRow:(NSUInteger)row
+	  linearBytesPerImage:(NSUInteger)image
+{
+	if (!rw_layout_copy(self, (uint8_t *)memory, bytes ? (uint8_t *)bytes + offset : NULL, row, image,
+			    slice, level, region, NO)) {
+		RW_ONCE("hakiosmetal: texture layout: copy out of texture memory outside level refused\n");
+	}
+}
+@end
+
+@interface HakiosRenderCacheEntry : NSObject {
+@public
+	uint64_t hash1, hash2;
+	size_t vertexAirLen, fragmentAirLen;
+	struct rwa_render_shape shape;
+	NSString *vertexName;
+	NSString *fragmentName;
+	HakiosMetalRenderPipeline *pipeline;
+}
+@end
+
+@implementation HakiosRenderCacheEntry
+- (void)dealloc
+{
+	[vertexName release];
+	[fragmentName release];
+	[pipeline release];
+	[super dealloc];
+}
+@end
+
 @implementation HakiosMetalDevice
 
 + (void)load
@@ -1747,8 +1959,13 @@ rw_metal_wanted_here(void)
 	const char *at, *me = getprogname();
 	size_t n = strlen(me);
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
-	    (at = strstr(args, "metal_procs=")) == NULL) {
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return YES;
+	}
+	if (strcmp(me, "cameracaptured") == 0 && strstr(args, "cam=0") != NULL) {
+		return NO;
+	}
+	if ((at = strstr(args, "metal_procs=")) == NULL) {
 		return YES;
 	}
 	at += strlen("metal_procs=");
@@ -1770,6 +1987,185 @@ rw_metal_wanted_here(void)
 	return NO;
 }
 
+static void
+rw_setenv_bootarg(const char *args, const char *key, const char *env)
+{
+	size_t klen = strlen(key);
+	const char *at;
+
+	for (at = strstr(args, key); at != NULL; at = strstr(at + 1, key)) {
+		if (at == args || at[-1] == ' ') {
+			char val[128] = { 0 };
+			size_t n;
+
+			at += klen;
+			if (*at == '"') {
+				at++;
+				n = strcspn(at, "\"");
+			} else {
+				n = strcspn(at, " ");
+			}
+			if (n > 0) {
+				memcpy(val, at, MIN(n, sizeof(val) - 1));
+				setenv(env, val, 1);
+				rw_print("%s=%s (boot-arg %s)\n", env, val, key);
+			}
+			break;
+		}
+	}
+}
+
+static void
+rw_apply_fd_debug(void)
+{
+	static BOOL done;
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	if (done) {
+		return;
+	}
+	done = YES;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	rw_setenv_bootarg(args, "fd_debug=", "FD_MESA_DEBUG");
+	rw_setenv_bootarg(args, "ir3_debug=", "IR3_SHADER_DEBUG");
+	rw_setenv_bootarg(args, "air_demote=", "AIR_DEMOTE");
+}
+
+static unsigned rw_data_type_size(NSUInteger type);
+
+static void
+rw_hash_mix(const void *data, size_t len, uint64_t *h1, uint64_t *h2)
+{
+	const uint8_t *p = (const uint8_t *)data;
+	uint64_t a = *h1, b = *h2;
+	size_t i = 0;
+
+	for (; i + 8 <= len; i += 8) {
+		uint64_t w;
+		memcpy(&w, p + i, 8);
+		a = (a ^ w) * 1099511628211ull;
+		b = (b * 6364136223846793005ull) ^ (w + 0x9e3779b97f4a7c15ull);
+	}
+	for (; i < len; i++) {
+		uint64_t c = p[i];
+		a = (a ^ c) * 1099511628211ull;
+		b = (b * 6364136223846793005ull) ^ (c + 0x9e3779b97f4a7c15ull);
+	}
+	*h1 = a;
+	*h2 = b;
+}
+
+static int
+rw_cmp_constant(const void *a, const void *b)
+{
+	const struct rwa_constant *ca = (const struct rwa_constant *)a;
+	const struct rwa_constant *cb = (const struct rwa_constant *)b;
+
+	if (ca->index < cb->index) {
+		return -1;
+	}
+	return ca->index > cb->index ? 1 : 0;
+}
+
+static void
+rw_hash_function_constants(id function, uint64_t *h1, uint64_t *h2)
+{
+	id values = function != nil ? objc_getAssociatedObject(function, &rw_key_values) : nil;
+
+	if (values == nil) {
+		return;
+	}
+	id base = objc_getAssociatedObject(function, &rw_key_base);
+	NSDictionary *declared = ((id (*)(id, SEL))objc_msgSend)(base != nil ? base : function,
+							 sel_getUid("functionConstantsDictionary"));
+	SEL value_of = sel_getUid("constantValueWithFunctionConstant:");
+
+	if (declared == nil || ![values respondsToSelector:value_of]) {
+		return;
+	}
+	unsigned count = 0, cap = (unsigned)[declared count];
+	struct rwa_constant *list = calloc(cap ? cap : 1, sizeof(*list));
+
+	if (list == NULL) {
+		return;
+	}
+	for (id name in declared) {
+		id fc = [declared objectForKey:name];
+		NSUInteger type = ((NSUInteger (*)(id, SEL))objc_msgSend)(fc, sel_getUid("type"));
+		NSUInteger index = ((NSUInteger (*)(id, SEL))objc_msgSend)(fc, sel_getUid("index"));
+		const void *p = ((const void *(*)(id, SEL, id))objc_msgSend)(values, value_of, fc);
+		unsigned size = rw_data_type_size(type);
+
+		if (p == NULL || count >= cap || size == 0 || size > sizeof(list[count].bytes)) {
+			continue;
+		}
+		list[count].index = (unsigned)index;
+		list[count].size = size;
+		memcpy(list[count].bytes, p, size);
+		count++;
+	}
+	if (count > 1) {
+		qsort(list, count, sizeof(*list), rw_cmp_constant);
+	}
+	rw_hash_mix(&count, sizeof(count), h1, h2);
+	for (unsigned i = 0; i < count; i++) {
+		rw_hash_mix(&list[i].index, sizeof(list[i].index), h1, h2);
+		rw_hash_mix(&list[i].size, sizeof(list[i].size), h1, h2);
+		rw_hash_mix(list[i].bytes, list[i].size, h1, h2);
+	}
+	free(list);
+}
+
+static void
+rw_hash_linked_list(NSArray *fns, const char *groupName, uint64_t *h1, uint64_t *h2)
+{
+	static SEL bitcode;
+
+	if (bitcode == NULL) {
+		bitcode = sel_getUid("bitcodeData");
+	}
+	for (id fn in fns) {
+		const char *ename = [fn respondsToSelector:@selector(name)] ? ([[fn name] UTF8String] ?: "") : "";
+		NSData *air = [fn respondsToSelector:bitcode] ? ((NSData *(*)(id, SEL))objc_msgSend)(fn, bitcode) : nil;
+		size_t alen = air != nil ? [air length] : 0;
+
+		if (groupName != NULL) {
+			rw_hash_mix(groupName, strlen(groupName) + 1, h1, h2);
+		}
+		rw_hash_mix(ename, strlen(ename) + 1, h1, h2);
+		rw_hash_mix(&alen, sizeof(alen), h1, h2);
+		if (alen > 0) {
+			rw_hash_mix([air bytes], alen, h1, h2);
+		}
+		rw_hash_function_constants(fn, h1, h2);
+	}
+}
+
+static void
+rw_hash_linked_functions(id linked, uint64_t *h1, uint64_t *h2)
+{
+	if (linked == nil) {
+		return;
+	}
+	if ([linked respondsToSelector:@selector(functions)]) {
+		rw_hash_linked_list([linked functions], "fn", h1, h2);
+	}
+	if ([linked respondsToSelector:@selector(privateFunctions)]) {
+		rw_hash_linked_list([linked privateFunctions], "priv", h1, h2);
+	}
+	if ([linked respondsToSelector:@selector(groups)]) {
+		NSDictionary *groups = [linked groups];
+		NSArray *keys = [[groups allKeys] sortedArrayUsingSelector:@selector(compare:)];
+
+		for (NSString *g in keys) {
+			rw_hash_linked_list(groups[g], [g UTF8String] ?: "", h1, h2);
+		}
+	}
+}
+
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
 	ensure_spi([self class]);
@@ -1788,6 +2184,9 @@ rw_metal_wanted_here(void)
 	if (port != IO_OBJECT_NULL) {
 		IOObjectRetain(port);
 	}
+	_renderCache = [[NSMutableDictionary alloc] init];
+	_copiedSurfaceCache = [[NSMutableDictionary alloc] init];
+	_copiedSurfaceOrder = [[NSMutableArray alloc] init];
 
 	/* The gpu this driver would actually drive. Not fatal if it is absent: the port
 	 * starts the Adreno only with the boot argument gpu=1, and a device object that
@@ -1804,6 +2203,8 @@ rw_metal_wanted_here(void)
 		         kr == KERN_SUCCESS ? "opened" : "refused", kr);
 		IOObjectRelease(gpu);
 	}
+
+	rw_apply_fd_debug();
 
 	/* And the compiler, if it is there. Its absence is not fatal: the device still has to
 	 * exist and answer, it just cannot make a pipeline (and says so when asked). */
@@ -1844,6 +2245,10 @@ rw_metal_wanted_here(void)
 
 - (void)dealloc
 {
+	[_renderCache release];
+	[_copiedSurfaceCache release];
+	[_copiedSurfaceOrder release];
+	[_architecture release];
 	if (_mesa != NULL) {
 		MESA_VOID(device_close, _mesa);
 	}
@@ -1961,8 +2366,9 @@ static NSData *rw_function_air(id function);
 		return [self fail:error with:@"a function in this descriptor does not answer "
 					     @"bitcodeData, so its AIR cannot be read"];
 	}
-	NSData *fragment_air = rw_function_air(fragment);
+	NSData *fragment_air = ((NSData *(*)(id, SEL))objc_msgSend)(fragment, bitcode);
 	const char *fragment_entry = [[fragment name] UTF8String];
+	BOOL null_stand_in = NO;
 	if (rw_generic_mode() == 2 &&
 	    rw_is_generic(objc_getAssociatedObject(fragment, &rw_key_base), objc_getAssociatedObject(fragment, &rw_key_values))) {
 		static unsigned stood_in;
@@ -1973,23 +2379,17 @@ static NSData *rw_function_air(id function);
 		}
 		fragment_air = [NSData dataWithBytesNoCopy:(void *)rw_null_air length:rw_null_air_len freeWhenDone:NO];
 		fragment_entry = "rw_null_fragment";
+		null_stand_in = YES;
 	}
-	NSData *vertex_air = vertex != nil ? rw_function_air(vertex) : nil;
+	NSData *vertex_air = vertex != nil ? ((NSData *(*)(id, SEL))objc_msgSend)(vertex, bitcode) : nil;
 
 	if (fragment_air == nil || [fragment_air length] == 0) {
 		return [self fail:error with:@"the fragment function has no bitcode"];
 	}
 
-	/* MTLLinkedFunctions: the functions a stage calls through NAME.MTL_VISIBLE_FN_REF (RenderBox's
-	 * custom effects -- SwiftUI shaders such as MercuryPoster's wallpaper -- as custom_fn), registered
-	 * against the fragment's bytes for the library to translate in (rw_register_linked) */
-	NSArray *fragmentLinked = nil;
-	if ([descriptor respondsToSelector:@selector(fragmentLinkedFunctions)]) {
-		fragmentLinked = rw_register_linked([descriptor fragmentLinkedFunctions], fragment_air,
-						    [descriptor label]);
-	}
-
-	struct rwa_render_shape shape = { .sample_count = (unsigned)[descriptor sampleCount] };
+	struct rwa_render_shape shape;
+	memset(&shape, 0, sizeof(shape));
+	shape.sample_count = (unsigned)[descriptor sampleCount];
 
 	/*
 	 * THE COLOUR ATTACHMENTS, each one's format AND ITS BLEND STATE.
@@ -2170,6 +2570,70 @@ static NSData *rw_function_air(id function);
 		}
 	}
 
+	const char *vertex_name = vertex != nil ? ([[vertex name] UTF8String] ?: "") : "";
+	const char *frag_name = fragment_entry ?: "";
+	NSString *vertexNameStr = [NSString stringWithUTF8String:vertex_name];
+	NSString *fragmentNameStr = [NSString stringWithUTF8String:frag_name];
+	size_t vertexAirLen = vertex_air != nil ? [vertex_air length] : 0;
+	size_t fragmentAirLen = [fragment_air length];
+	uint64_t h1 = 1469598103934665603ull, h2 = 0x517cc1b727220a95ull;
+
+	rw_hash_mix(&shape, sizeof(shape), &h1, &h2);
+	rw_hash_mix(vertex_name, strlen(vertex_name) + 1, &h1, &h2);
+	rw_hash_mix(&vertexAirLen, sizeof(vertexAirLen), &h1, &h2);
+	if (vertexAirLen > 0) {
+		rw_hash_mix([vertex_air bytes], vertexAirLen, &h1, &h2);
+		rw_hash_function_constants(vertex, &h1, &h2);
+	}
+	rw_hash_mix(frag_name, strlen(frag_name) + 1, &h1, &h2);
+	rw_hash_mix(&fragmentAirLen, sizeof(fragmentAirLen), &h1, &h2);
+	rw_hash_mix([fragment_air bytes], fragmentAirLen, &h1, &h2);
+	if (!null_stand_in) {
+		rw_hash_function_constants(fragment, &h1, &h2);
+	}
+	id fragmentLinkedDesc = [descriptor respondsToSelector:@selector(fragmentLinkedFunctions)]
+		? [descriptor fragmentLinkedFunctions] : nil;
+	rw_hash_linked_functions(fragmentLinkedDesc, &h1, &h2);
+
+	NSNumber *cacheKey = @(h1);
+	if (_renderCache != nil) {
+		HakiosMetalRenderPipeline *cached = nil;
+
+		@synchronized(_renderCache) {
+			for (HakiosRenderCacheEntry *e in _renderCache[cacheKey]) {
+				if (e->hash1 == h1 && e->hash2 == h2 &&
+				    e->vertexAirLen == vertexAirLen && e->fragmentAirLen == fragmentAirLen &&
+				    memcmp(&e->shape, &shape, sizeof(shape)) == 0 &&
+				    [e->vertexName isEqualToString:vertexNameStr] &&
+				    [e->fragmentName isEqualToString:fragmentNameStr]) {
+					cached = [e->pipeline retain];
+					break;
+				}
+			}
+		}
+		if (cached != nil) {
+			if (error != NULL) {
+				*error = nil;
+			}
+			RW_AGAIN("render pipeline cache hit: %s + %s\n", vertex_name[0] ? vertex_name : "(generated)", frag_name);
+			return cached;
+		}
+	}
+
+	if (!null_stand_in) {
+		fragment_air = rw_function_air(fragment);
+	}
+	if (vertex != nil) {
+		vertex_air = rw_function_air(vertex);
+	}
+	/* MTLLinkedFunctions: the functions a stage calls through NAME.MTL_VISIBLE_FN_REF (RenderBox's
+	 * custom effects -- SwiftUI shaders such as MercuryPoster's wallpaper -- as custom_fn), registered
+	 * against the fragment's bytes for the library to translate in (rw_register_linked) */
+	NSArray *fragmentLinked = nil;
+	if (fragmentLinkedDesc != nil) {
+		fragmentLinked = rw_register_linked(fragmentLinkedDesc, fragment_air, [descriptor label]);
+	}
+
 	/* Which functions each of CoreAnimation's pipelines is made of, once per label: its labels name the
 	 * uber shader's configuration (PBGRABsovXm_TvrbA2Xhfn_... is a variable blur), and whether that is a
 	 * specialised fixed_frag, an unspecialised one, or one of the plain shaders decides what it draws. */
@@ -2252,6 +2716,42 @@ static NSData *rw_function_air(id function);
 											info:&info
 										  descriptor:descriptor];
 	[made hakiosSetLinked:fragmentLinked];
+	if (made != nil && _renderCache != nil) {
+		@synchronized(_renderCache) {
+			HakiosMetalRenderPipeline *existing = nil;
+			NSMutableArray *bucket = _renderCache[cacheKey];
+
+			for (HakiosRenderCacheEntry *e in bucket) {
+				if (e->hash1 == h1 && e->hash2 == h2 &&
+				    e->vertexAirLen == vertexAirLen && e->fragmentAirLen == fragmentAirLen &&
+				    memcmp(&e->shape, &shape, sizeof(shape)) == 0 &&
+				    [e->vertexName isEqualToString:vertexNameStr] &&
+				    [e->fragmentName isEqualToString:fragmentNameStr]) {
+					existing = [e->pipeline retain];
+					break;
+				}
+			}
+			if (existing != nil) {
+				[made release];
+				return existing;
+			}
+			if (bucket == nil) {
+				bucket = [NSMutableArray array];
+				_renderCache[cacheKey] = bucket;
+			}
+			HakiosRenderCacheEntry *entry = [[HakiosRenderCacheEntry alloc] init];
+			entry->hash1 = h1;
+			entry->hash2 = h2;
+			entry->vertexAirLen = vertexAirLen;
+			entry->fragmentAirLen = fragmentAirLen;
+			entry->shape = shape;
+			entry->vertexName = [vertexNameStr copy];
+			entry->fragmentName = [fragmentNameStr copy];
+			entry->pipeline = [made retain];
+			[bucket addObject:entry];
+			[entry release];
+		}
+	}
 	return made;
 }
 
@@ -2364,12 +2864,14 @@ static NSData *rw_function_air(id function);
 - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
 			isHeapOrBufferBacked:(BOOL)backed
 {
-	(void)descriptor;
 	(void)backed;
-	RW_ONCE("hakiosmetal: a texture layout was asked for and this driver has none to give; "
-		"CoreAnimation sizes a surface with it before any texture exists, and nil is the "
-		"answer until a boot says nil is not tolerated\n");
-	return nil;
+	HakiosMetalTextureLayout *layout = rw_texture_layout_new(descriptor);
+
+	if (layout == nil) {
+		RW_AGAIN("newTextureLayoutWithDescriptor: no layout for pixel format %lu, %lu samples\n",
+			 (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor sampleCount]);
+	}
+	return layout;
 }
 
 /*
@@ -2416,15 +2918,49 @@ static NSData *rw_function_air(id function);
 		     descriptor:(MTLTextureDescriptor *)descriptor
 		    deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	(void)bytes;
-	(void)length;
-	(void)descriptor;
-	(void)deallocator;
-	RW_ONCE("hakiosmetal: a texture over the caller's own memory was asked for, and the "
-		"contract has no import for a bare pointer -- only for an IOSurface. Copying "
-		"instead would be worse than nil: the caller writes to its pages and expects the "
-		"texture to follow\n");
-	return nil;
+	HakiosMetalTextureLayout *layout = rw_texture_layout_new(descriptor);
+	NSUInteger usage = [descriptor usage];
+	id texture = nil;
+
+	if (bytes == NULL || layout == nil ||
+	    (usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) ||
+	    (length != 0 && length < layout->_size)) {
+		RW_AGAIN("newTextureWithBytesNoCopy: refused: format %lu %lux%lu usage %#lx, %lu bytes for layout %lu\n",
+			 (unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor width],
+			 (unsigned long)[descriptor height], (unsigned long)usage, (unsigned long)length,
+			 (unsigned long)(layout ? layout->_size : 0));
+		[layout release];
+		return nil;
+	}
+	texture = [self newTextureWithDescriptor:descriptor];
+	for (NSUInteger slice = 0; texture != nil && slice < layout->_slices; slice++) {
+		for (NSUInteger level = 0; level < layout->_levels; level++) {
+			MTLRegion region = MTLRegionMake3D(0, 0, 0,
+							   rw_layout_extent(layout->_width, level),
+							   rw_layout_extent(layout->_height, level),
+							   rw_layout_extent(layout->_depth, level));
+
+			[texture replaceRegion:region mipmapLevel:level slice:slice
+				     withBytes:(const uint8_t *)bytes + rw_layout_offset(layout, slice, level)
+				   bytesPerRow:rw_layout_row_bytes(layout, level)
+				 bytesPerImage:rw_layout_image_bytes(layout, level)];
+		}
+	}
+	if (texture != nil && deallocator != nil) {
+		static char owner_key;
+		NSData *owner = [[NSData alloc] initWithBytesNoCopy:bytes
+							     length:length ? length : layout->_size
+							deallocator:deallocator];
+
+		objc_setAssociatedObject(texture, &owner_key, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		[owner release];
+	}
+	RW_ONCE("hakiosmetal: first texture over caller memory: format %lu %lux%lu, %lu levels, %lu bytes\n",
+		(unsigned long)[descriptor pixelFormat], (unsigned long)[descriptor width],
+		(unsigned long)[descriptor height], (unsigned long)layout->_levels,
+		(unsigned long)layout->_size);
+	[layout release];
+	return texture;
 }
 
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
@@ -2452,9 +2988,17 @@ static NSData *rw_function_air(id function);
 		rw_print("%s\n", why);
 		return nil;
 	}
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:self
-							 texture:texture
-							   shape:&shape];
+	HakiosMetalTexture *t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
+									 texture:texture
+									   shape:&shape];
+	if (t != nil && [descriptor respondsToSelector:@selector(swizzle)] &&
+	    mesa.texture_set_swizzle != NULL) {
+		MTLTextureSwizzleChannels sw = [descriptor swizzle];
+		t->_swizzle = sw;
+		mesa.texture_set_swizzle(t->_texture, (unsigned)sw.red, (unsigned)sw.green,
+					 (unsigned)sw.blue, (unsigned)sw.alpha);
+	}
+	return t;
 }
 
 /* The sampler's own base class exists and owes its protocol nothing, so this is the cheapest
@@ -3035,10 +3579,34 @@ static NSData *rw_function_air(id function);
 - (uint64_t)halfFPConfig   { return 0; }
 - (uint64_t)doubleFPConfig { return 0; }
 
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format
+{
+	struct rw_block b;
+
+	if (rw_format_block(format, &b) && b.width == 1) {
+		if (b.bytes >= 16) {
+			return 256;
+		}
+		if (b.bytes >= 8) {
+			return 128;
+		}
+	}
+	return 64;
+}
+
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format
 {
-	(void)format;
-	return 16;   /* a placeholder: the real figure is per format and belongs to Mesa */
+	return [self minimumLinearTextureAlignmentForPixelFormat:format];
+}
+
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes
+{
+	return 64;
+}
+
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes
+{
+	return 64;
 }
 
 /* Heaps are suballocation of one big allocation, and nothing here suballocates yet. Metal's
@@ -3100,29 +3668,102 @@ static NSData *rw_function_air(id function);
 		 * A surface the GPU cannot take as it is -- rows the Adreno cannot step by (480
 		 * bytes), a format or a pitch its import refuses -- is still a picture somebody
 		 * wants drawn: a texture of this driver's own with the surface's pixels copied in.
-		 * What that loses is the sharing: a later change to the surface is not seen. The
-		 * surfaces this happens to are icons and other pictures made once and shown.
+		 * Share one copy per IOSurface+shape across callers so writes/updates are seen by all.
 		 */
-		id copy = (p == 0 && [d textureType] == MTLTextureType2D) ? [self newTextureWithDescriptor:d] : nil;
-
-		if (copy != nil && [copy isKindOfClass:[HakiosMetalTexture class]]) {
-			const void *base = IOSurfaceGetBaseAddress((IOSurfaceRef)s);
-			size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
-
-			/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
-			[(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s];
-			if (base != NULL && row != 0) {
-				RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
-				return copy;
+		if (p == 0 && [d textureType] == MTLTextureType2D) {
+			uint32_t sid = IOSurfaceGetID((IOSurfaceRef)s);
+			unsigned swizzleKey = 0;
+			if ([d respondsToSelector:@selector(swizzle)]) {
+				MTLTextureSwizzleChannels sw = [d swizzle];
+				swizzleKey = (unsigned)sw.red | ((unsigned)sw.green << 4) |
+				             ((unsigned)sw.blue << 8) | ((unsigned)sw.alpha << 12);
 			}
+			NSString *key = sid != 0
+				? [NSString stringWithFormat:@"id:%u:%lu:%lu:%lux%lu:%u", sid, (unsigned long)p,
+					(unsigned long)[d pixelFormat], (unsigned long)[d width],
+					(unsigned long)[d height], swizzleKey]
+				: [NSString stringWithFormat:@"ptr:%p:%lu:%lu:%lux%lu:%u", s, (unsigned long)p,
+					(unsigned long)[d pixelFormat], (unsigned long)[d width],
+					(unsigned long)[d height], swizzleKey];
+			NSUInteger wantUsage = [d usage];
+			HakiosMetalTexture *cached = nil;
+
+			if (_copiedSurfaceCache != nil) {
+				@synchronized(_copiedSurfaceCache) {
+					HakiosMetalTexture *hit = [_copiedSurfaceCache objectForKey:key];
+					if (hit != nil && (wantUsage == 0 || (wantUsage & hit->_shape.usage) == wantUsage)) {
+						cached = [hit retain];
+					}
+				}
+			}
+			if (cached != nil) {
+				if (IOSurfaceGetSeed((IOSurfaceRef)s) != cached->_copiedSeed) {
+					[cached copyFromSurface:(IOSurfaceRef)s];
+				}
+				RW_AGAIN("a surface the GPU cannot take as it is, shared copy (%s)\n", why);
+				return cached;
+			}
+
+			id copy = nil;
+			struct rw_block blk;
+			if (rw_format_block([d pixelFormat], &blk) && blk.width == 1 && wantUsage != 0 &&
+			    (wantUsage & (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) !=
+				(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) {
+				MTLTextureDescriptor *dc = [[d copy] autorelease];
+				[dc setUsage:wantUsage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget];
+				copy = [self newTextureWithDescriptor:dc];
+			}
+			if (copy == nil) {
+				copy = [self newTextureWithDescriptor:d];
+			}
+			if (copy != nil && [copy isKindOfClass:[HakiosMetalTexture class]]) {
+				const void *base = IOSurfaceGetBaseAddress((IOSurfaceRef)s);
+				size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
+
+				/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
+				[(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s];
+				if (base != NULL && row != 0) {
+					if (_copiedSurfaceCache != nil) {
+						@synchronized(_copiedSurfaceCache) {
+							HakiosMetalTexture *race = [_copiedSurfaceCache objectForKey:key];
+							if (race != nil &&
+							    (wantUsage == 0 || (wantUsage & race->_shape.usage) == wantUsage)) {
+								HakiosMetalTexture *ret = [race retain];
+								[copy release];
+								RW_AGAIN("a surface the GPU cannot take as it is, shared copy (%s)\n", why);
+								return ret;
+							}
+							if ([_copiedSurfaceOrder count] >= 32) {
+								NSString *evict = [_copiedSurfaceOrder objectAtIndex:0];
+								[_copiedSurfaceCache removeObjectForKey:evict];
+								[_copiedSurfaceOrder removeObjectAtIndex:0];
+							}
+							if ([_copiedSurfaceCache objectForKey:key] == nil) {
+								[_copiedSurfaceOrder addObject:key];
+							}
+							[_copiedSurfaceCache setObject:copy forKey:key];
+						}
+					}
+					RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
+					return copy;
+				}
+			}
+			[copy release];
 		}
-		[copy release];
 		RW_AGAIN("no drawable: %s\n", why);
 		return nil;
 	}
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:self
-							 texture:texture
-							   shape:&shape];
+	HakiosMetalTexture *t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self
+									 texture:texture
+									   shape:&shape];
+	if (t != nil && [d respondsToSelector:@selector(swizzle)] &&
+	    mesa.texture_set_swizzle != NULL) {
+		MTLTextureSwizzleChannels sw = [d swizzle];
+		t->_swizzle = sw;
+		mesa.texture_set_swizzle(t->_texture, (unsigned)sw.red, (unsigned)sw.green,
+					 (unsigned)sw.blue, (unsigned)sw.alpha);
+	}
+	return t;
 }
 - (id)newBufferWithIOSurface:(void *)surface        { (void)surface; return nil; }
 /*
@@ -3561,6 +4202,17 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	return _mesa;
 }
 
+- (void)mirrorBackToCallerBytes:(NSUInteger)offset length:(NSUInteger)length
+{
+	if (_callerBytes != NULL && _contents != NULL && offset < _length && length > 0) {
+		size_t n = MIN((size_t)length, (size_t)(_length - offset));
+
+		memcpy((uint8_t *)_callerBytes + offset, (const uint8_t *)_contents + offset, n);
+		_callerHash = rw_bytes_hash_all(_callerBytes, _length);
+		_callerEpoch = rw_commit_epoch;
+	}
+}
+
 - (void)dealloc
 {
 	if (_mesa != NULL) {
@@ -3583,6 +4235,7 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 }
 
 - (void *)contents          { return _contents; }
+- (const void *)hakiosCallerBytes { return _callerBytes; }
 - (NSUInteger)length        { return _length; }
 - (id)device                { return _owner; }
 - (uint64_t)gpuAddress      { return _iova; }
@@ -3735,6 +4388,7 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	_owner = device;
 	_texture = texture;
 	_shape = *shape;
+	_swizzle = MTLTextureSwizzleChannelsDefault;
 	return self;
 }
 
@@ -3761,8 +4415,24 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	size_t row = IOSurfaceGetBytesPerRow(surface);
 	uint64_t h = 1469598103934665603ull;
 
-	if (base == NULL) {
+	if (base == NULL || rows == 0 || bytes == 0 || row == 0) {
 		return 0;
+	}
+	if (rows <= 65536 / bytes) {
+		for (size_t y = 0; y < rows; y++) {
+			const uint8_t *p = base + y * row;
+			size_t x = 0;
+
+			for (; x + 8 <= bytes; x += 8) {
+				uint64_t v;
+				memcpy(&v, p + x, sizeof(v));
+				h = (h ^ v) * 1099511628211ull;
+			}
+			for (; x < bytes; x++) {
+				h = (h ^ p[x]) * 1099511628211ull;
+			}
+		}
+		return h;
 	}
 	for (size_t y = 0; y < rows; y += 3) {
 		const uint64_t *w = (const uint64_t *)(base + y * row);
@@ -3779,16 +4449,45 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
 	const void *base = IOSurfaceGetBaseAddress(surface);
 	size_t row = IOSurfaceGetBytesPerRow(surface);
+	size_t width = MIN((size_t)_shape.width, IOSurfaceGetWidth(surface));
+	size_t height = MIN((size_t)_shape.height, IOSurfaceGetHeight(surface));
+	uint32_t seed = IOSurfaceGetSeed(surface);
 
-	if (base != NULL && row != 0) {
-		uint64_t h = rw_surface_hash(surface, _shape.height, MIN(row, (size_t)_shape.width * 4));
+	if (base != NULL && row != 0 && width != 0 && height != 0) {
+		size_t bpe = IOSurfaceGetBytesPerElement(surface);
+		size_t bytes = MIN(row, width * (bpe ? bpe : 4));
+		uint64_t h = rw_surface_hash(surface, height, bytes);
 
-		if (_copiedFrom != NULL && h == _copiedHash) {
+		if (_copiedFrom != NULL && seed == _copiedSeed && h == _copiedHash) {
 			_copiedStable++;
 		} else {
-			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
-				  withBytes:base bytesPerRow:row];
-			rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
+			if (_shape.pixel_format == 94 && IOSurfaceGetPixelFormat(surface) == 'BGRA') {
+				uint32_t *tmp = malloc(width * height * sizeof(uint32_t));
+
+				if (tmp != NULL) {
+					for (size_t y = 0; y < height; y++) {
+						const uint8_t *src = (const uint8_t *)base + y * row;
+						uint32_t *dst = tmp + y * width;
+
+						for (size_t x = 0; x < width; x++) {
+							const uint8_t *p = src + x * 4;
+							uint32_t b10 = ((uint32_t)p[0] << 2) | (p[0] >> 6);
+							uint32_t g10 = ((uint32_t)p[1] << 2) | (p[1] >> 6);
+							uint32_t r10 = ((uint32_t)p[2] << 2) | (p[2] >> 6);
+							uint32_t a2 = ((uint32_t)p[3] * 3u + 127u) / 255u;
+
+							dst[x] = b10 | (g10 << 10) | (r10 << 20) | (a2 << 30);
+						}
+					}
+					[self replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+						  withBytes:tmp bytesPerRow:width * 4];
+					free(tmp);
+				}
+			} else {
+				[self replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+					  withBytes:base bytesPerRow:row];
+			}
+			rw_say_surface_colour(surface, base, row, width, height, true);
 			_copiedStable = 0;
 			_copiedHash = h;
 		}
@@ -3818,9 +4517,20 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 		size_t rows = _shape.height ? _shape.height : 1;
 
 		if (base != NULL) {
+			size_t len = _bufferRow * rows;
+			const uint8_t *caller = [_copiedFromBuffer isKindOfClass:[HakiosMetalBuffer class]]
+				? [(HakiosMetalBuffer *)_copiedFromBuffer hakiosCallerBytes]
+				: NULL;
+
 			[self getBytes:base + _bufferOffset bytesPerRow:_bufferRow
 			    fromRegion:MTLRegionMake2D(0, 0, _shape.width, rows) mipmapLevel:0];
-			_copiedHash = rw_bytes_hash(base + _bufferOffset, _bufferRow * rows);
+			[(HakiosMetalBuffer *)_copiedFromBuffer mirrorBackToCallerBytes:_bufferOffset length:len];
+			if (caller != NULL && _bufferOffset + len <= [_copiedFromBuffer length]) {
+				_copiedHash = rw_bytes_hash_all(caller + _bufferOffset, len);
+			} else {
+				_copiedHash = rw_bytes_hash_all(base + _bufferOffset, len);
+			}
+			_copiedBufferEpoch = rw_commit_epoch;
 		}
 		return;
 	}
@@ -3834,14 +4544,38 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	size_t height = MIN((size_t)_shape.height, IOSurfaceGetHeight(_copiedFrom));
 
 	if (base != NULL && row != 0 && width != 0 && height != 0) {
-		[self getBytes:base bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+		if (_shape.pixel_format == 94 && IOSurfaceGetPixelFormat(_copiedFrom) == 'BGRA') {
+			uint32_t *tmp = malloc(width * height * sizeof(uint32_t));
+
+			if (tmp != NULL) {
+				[self getBytes:tmp bytesPerRow:width * 4
+				    fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+				for (size_t y = 0; y < height; y++) {
+					const uint32_t *src = tmp + y * width;
+					uint8_t *dst = (uint8_t *)base + y * row;
+
+					for (size_t x = 0; x < width; x++) {
+						uint32_t px = src[x];
+						uint8_t *p = dst + x * 4;
+
+						p[0] = (uint8_t)((px & 0x3ffu) >> 2);
+						p[1] = (uint8_t)(((px >> 10) & 0x3ffu) >> 2);
+						p[2] = (uint8_t)(((px >> 20) & 0x3ffu) >> 2);
+						p[3] = (uint8_t)(((px >> 30) & 0x3u) * 85u);
+					}
+				}
+				free(tmp);
+			}
+		} else {
+			[self getBytes:base bytesPerRow:row
+			    fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+		}
 		rw_say_surface_colour(_copiedFrom, base, row, width, height, false);
+		size_t bpe = IOSurfaceGetBytesPerElement(_copiedFrom);
+		_copiedHash = rw_surface_hash(_copiedFrom, height, MIN(row, width * (bpe ? bpe : 4)));
 	}
 	if (locked) {
 		IOSurfaceUnlock(_copiedFrom, 0, NULL);
-	}
-	if (base != NULL && row != 0) {
-		_copiedHash = rw_surface_hash(_copiedFrom, _shape.height, MIN(row, (size_t)_shape.width * 4));
 	}
 	_copiedSeed = IOSurfaceGetSeed(_copiedFrom);
 	_copiedAt = mach_absolute_time();
@@ -3884,21 +4618,12 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	         (unsigned long long)lit, (unsigned long long)n);
 }
 
-/* the FNV-1a of a run of bytes, every fifth word: what tells a changed buffer from one that has not */
-static uint64_t
-rw_bytes_hash(const uint8_t *bytes, size_t length)
-{
-	const uint64_t *w = (const uint64_t *)bytes;
-	uint64_t h = 1469598103934665603ull;
-
-	for (size_t x = 0; x < length / 8; x += 5) {
-		h = (h ^ w[x]) * 1099511628211ull;
-	}
-	return h;
-}
-
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row
 {
+	if (_copiedAt != 0 && _copiedBufferEpoch == rw_commit_epoch) {
+		return;
+	}
+	(void)[buffer mesaBuffer];
 	const uint8_t *base = [buffer contents];
 
 	if (base == NULL) {
@@ -3909,12 +4634,21 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 		_bufferOffset = offset;
 		_bufferRow = row;
 	}
-	uint64_t h = rw_bytes_hash(base + offset, row * (_shape.height ? _shape.height : 1));
+	size_t rows = _shape.height ? _shape.height : 1;
+	size_t len = row * rows;
+	const uint8_t *caller = [buffer isKindOfClass:[HakiosMetalBuffer class]]
+		? [(HakiosMetalBuffer *)buffer hakiosCallerBytes]
+		: NULL;
+	const uint8_t *src = (caller != NULL && offset + len <= [buffer length])
+		? caller + offset
+		: base + offset;
+	uint64_t h = rw_bytes_hash_all(src, len);
+	_copiedBufferEpoch = rw_commit_epoch;
 	if (_copiedAt != 0 && h == _copiedHash) {
 		return;
 	}
-	[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height ? _shape.height : 1) mipmapLevel:0
-		  withBytes:base + offset bytesPerRow:row];
+	[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, rows) mipmapLevel:0
+		  withBytes:src bytesPerRow:row];
 	_copiedHash = h;
 	_copiedAt = mach_absolute_time();
 }
@@ -4115,17 +4849,65 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 	struct rwa_texture_shape shape = _shape;
 
 	shape.pixel_format = (unsigned)format;
-	return [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner texture:view shape:&shape];
+	HakiosMetalTexture *t = [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner
+									  texture:view
+									    shape:&shape];
+	if (t != nil) {
+		t->_swizzle = _swizzle;
+		if (_copiedFrom != NULL) {
+			t->_copiedFrom = (IOSurfaceRef)CFRetain(_copiedFrom);
+			t->_copiedHash = _copiedHash;
+			t->_copiedSeed = _copiedSeed;
+			t->_copiedAt = _copiedAt;
+		}
+		if (_copiedFromBuffer != nil) {
+			t->_copiedFromBuffer = [_copiedFromBuffer retain];
+			t->_bufferOffset = _bufferOffset;
+			t->_bufferRow = _bufferRow;
+			t->_copiedHash = _copiedHash;
+		}
+	}
+	return t;
 }
+static MTLTextureSwizzleChannels
+rw_compose_swizzle(MTLTextureSwizzleChannels parent, MTLTextureSwizzleChannels view)
+{
+	MTLTextureSwizzle p[4] = { parent.red, parent.green, parent.blue, parent.alpha };
+	MTLTextureSwizzle v[4] = { view.red, view.green, view.blue, view.alpha };
+	MTLTextureSwizzle out[4];
+	for (unsigned i = 0; i < 4; i++) {
+		switch (v[i]) {
+		case MTLTextureSwizzleRed:   out[i] = p[0]; break;
+		case MTLTextureSwizzleGreen: out[i] = p[1]; break;
+		case MTLTextureSwizzleBlue:  out[i] = p[2]; break;
+		case MTLTextureSwizzleAlpha: out[i] = p[3]; break;
+		default:                     out[i] = v[i]; break;
+		}
+	}
+	return MTLTextureSwizzleChannelsMake(out[0], out[1], out[2], out[3]);
+}
+
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
 			     levels:(NSRange)levels
 			     slices:(NSRange)slices
 			    swizzle:(MTLTextureSwizzleChannels)swizzle
 {
-	(void)swizzle;
-	return [self newTextureViewWithPixelFormat:format textureType:type levels:levels
-					    slices:slices];
+	HakiosMetalTexture *t = [self newTextureViewWithPixelFormat:format
+							textureType:type
+							     levels:levels
+							     slices:slices];
+	if (t != nil) {
+		MTLTextureSwizzleChannels composed = rw_compose_swizzle(_swizzle, swizzle);
+		t->_swizzle = composed;
+		if (mesa.texture_set_swizzle != NULL && t->_texture != NULL) {
+			mesa.texture_set_swizzle(t->_texture, (unsigned)composed.red,
+						 (unsigned)composed.green,
+						 (unsigned)composed.blue,
+						 (unsigned)composed.alpha);
+		}
+	}
+	return t;
 }
 - (id)newSharedTextureHandle { return nil; }   /* nothing here is shared between processes */
 
@@ -4136,15 +4918,21 @@ rw_bytes_hash(const uint8_t *bytes, size_t length)
 {
 	return (_shape.type == 3 || _shape.type == 4) ? 6 : 1;
 }
-/* The identity swizzle, and it is the truth rather than a default: a texture of this driver
- * is made from a descriptor's format alone and nothing reorders its channels, so red reads
- * as red. MTLTextureSwizzleChannelsDefault is that same quadruple. */
 - (MTLTextureSwizzleChannels)swizzle
 {
-	return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
-					     MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+	return _swizzle;
 }
-- (unsigned int)swizzleKey { return 0; }   /* the key of "nothing is swizzled" */
+- (unsigned int)swizzleKey
+{
+	if (_swizzle.red == MTLTextureSwizzleRed &&
+	    _swizzle.green == MTLTextureSwizzleGreen &&
+	    _swizzle.blue == MTLTextureSwizzleBlue &&
+	    _swizzle.alpha == MTLTextureSwizzleAlpha) {
+		return 0;
+	}
+	return (unsigned int)_swizzle.red | ((unsigned int)_swizzle.green << 4) |
+	       ((unsigned int)_swizzle.blue << 8) | ((unsigned int)_swizzle.alpha << 12) | 0x10000u;
+}
 /* Nothing here is a view, so every texture is its own root, and nil is what Apple's own
  * resource answers for one that was allocated rather than derived. */
 - (id)rootResource { return nil; }
@@ -5418,6 +6206,19 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			}
 			continue;
 		}
+		if (work->render == nil && !work->clearOnly) {
+			for (unsigned i = 0; i < work->textureCount && i < RW_MAX_BUFFERS; i++) {
+				if ([work->textures[i] isKindOfClass:[HakiosMetalTexture class]]) {
+					HakiosMetalTexture *t = (HakiosMetalTexture *)work->textures[i];
+					if ((t->_copiedFrom != NULL || t->_copiedFromBuffer != nil) &&
+					    (t->_shape.usage == 0 ||
+					     (t->_shape.usage & (MTLTextureUsageShaderWrite | 0x20u /* MTLTextureUsageShaderAtomic */)))) {
+						[t writeBackToSurface];
+					}
+				}
+			}
+			continue;
+		}
 		for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
 			if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]]) {
 				[(HakiosMetalTexture *)work->color[i] writeBackToSurface];
@@ -5737,6 +6538,8 @@ rw_bisect_skipped_group(void)
 		.depth_bias = work->depthBias[0],
 		.depth_slope_scale = work->depthBias[1],
 		.depth_bias_clamp = work->depthBias[2],
+		.blend_color = { work->blendColor[0], work->blendColor[1],
+				 work->blendColor[2], work->blendColor[3] },
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
@@ -6026,6 +6829,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	NSUInteger _indirectOffset;
 	unsigned _cullMode, _winding, _fillMode, _depthClamp;   /* raster state, Metal's enums */
 	float _depthBias[3];
+	float _blendColor[4];
 	id _depth;
 	id _depthStencilState;
 	float _clearDepth;
@@ -6305,7 +7109,10 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {
-	(void)r; (void)g; (void)b; (void)a;
+	_blendColor[0] = r;
+	_blendColor[1] = g;
+	_blendColor[2] = b;
+	_blendColor[3] = a;
 }
 
 - (void)recordDraw:(NSUInteger)primitive
@@ -6392,6 +7199,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	work->fillMode = _fillMode;
 	work->depthClamp = _depthClamp;
 	memcpy(work->depthBias, _depthBias, sizeof(_depthBias));
+	memcpy(work->blendColor, _blendColor, sizeof(_blendColor));
 	work->vertexBufferCount = _vertexBufferCount;
 	for (unsigned i = 0; i < _vertexBufferCount; i++) {
 		work->vertexBuffers[i] = _vertexBuffers[i];
@@ -6503,11 +7311,15 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 
 - (void)setVertexTexture:(id)texture atIndex:(NSUInteger)index
 {
-	(void)texture; (void)index;   /* the contract binds textures to the fragment stage only */
+	if (texture != nil) {
+		RW_ONCE("vertex texture bound at index %lu (ignored)\n", (unsigned long)index);
+	}
 }
 - (void)setVertexTextures:(const id *)textures withRange:(NSRange)range
 {
-	(void)textures; (void)range;
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexTexture:textures[i] atIndex:range.location + i];
+	}
 }
 - (void)setVertexSamplerState:(id)sampler atIndex:(NSUInteger)index
 {

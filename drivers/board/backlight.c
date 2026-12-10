@@ -291,6 +291,8 @@ dsi_wr(uint32_t off, uint32_t val)
 	}
 }
 
+extern int get_preemption_level(void);
+
 static bool
 dsi_reachable(bool may_enable)
 {
@@ -300,7 +302,13 @@ dsi_reachable(bool may_enable)
 	if (gcc == 0 || dispcc == 0 || dsi == 0) {
 		return false;
 	}
-	hakios_disp_clock_lock();
+	if (!ml_get_interrupts_enabled() || get_preemption_level() != 0) {
+		if (!lck_mtx_try_lock(&disp_clock_lock)) {
+			return false;
+		}
+	} else {
+		hakios_disp_clock_lock();
+	}
 	found = rd(gcc + profile.gcc_disp_ahb_cbcr);
 	if (!(found & CBCR_ENABLE)) {
 		if (!may_enable) {

@@ -867,6 +867,7 @@ number(int value)
 struct service {
 	CFMutableDictionaryRef properties;
 	volatile bool opened;
+	volatile bool quantized;
 	volatile long long report_interval;     /* the "ReportInterval" a client last set (microseconds; -1: none yet) */
 	volatile int asked;             /* how many times a client has set it: a new one wants the current state */
 	IOHIDEventRef last;             /* the last event sent (the orientation's, the light's, the proximity's), for copyEvent */
@@ -918,6 +919,9 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
 	    CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)) {
 		((struct service *)refcon)->opened = true;
+	}
+	if (key != NULL && CFEqual(key, CFSTR("QuantizationDPI"))) {
+		((struct service *)refcon)->quantized = true;
 	}
 	if (key != NULL && value != NULL && CFEqual(key, CFSTR("DetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
 		int mode = 0;
@@ -1057,6 +1061,7 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 	}
 	for (int attempt = 1; attempt <= 20; attempt++) {
 		made->opened = false;
+		made->quantized = false;
 		service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
 		if (service == NULL) {
 			break;
@@ -1064,13 +1069,20 @@ make_service_ours(IOHIDEventSystemClientRef client, const char *product, int pag
 		for (int tenths = 0; tenths < 20 && !made->opened; tenths++) {
 			usleep(100000);
 		}
-		if (made->opened) {
+		if (made->opened && display) {
+			for (int tenths = 0; tenths < 20 && !made->quantized; tenths++) {
+				usleep(100000);
+			}
+		}
+		if (made->opened && (!display || made->quantized)) {
 			break;
 		}
-		say("hakios: input: the event server has not opened \"%s\" (attempt %d): making it again\n", product, attempt);
+		say("hakios: input: the event server has not %s \"%s\" (attempt %d): making it again\n",
+		    !made->opened ? "opened" : "quantized", product, attempt);
 		IOHIDVirtualServiceClientRemove(service);
 		CFRelease(service);
 		service = NULL;
+		usleep(500000);
 	}
 	if (kept != NULL) {
 		*kept = made;
@@ -2165,26 +2177,31 @@ input_thread(__unused void *arg)
 				if (buttons != NULL) {
 					send_button(buttons, &t);
 				}
-			} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
-				/*
-				 * The display is off and a tap is to wake it. The lock button is what wakes it here:
-				 * press it for the finger, and keep the rest of this touch to ourselves.
-				 */
-				struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
-
-				send_button(buttons, &press);
-				press.type = HAKIOS_BUTTON_UP;
-				send_button(buttons, &press);
-				waking |= 1u << (t.finger & 31);
-			} else if (waking & (1u << (t.finger & 31))) {
-				if (t.type == HAKIOS_TOUCH_UP) {
+			} else {
+				if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) != TOUCH_MODE_WAKE) {
 					waking &= ~(1u << (t.finger & 31));
 				}
-			} else {
-				send_touch(screen, &t);
-				if (touch_latency) {
-					say("tl: i %u posted %llu read %llu sent %llu (%u of %u read, %u moves skipped so far)\n", t.type,
-					    micros(t.time), micros(read_at), micros(mach_absolute_time()), k + 1, n, skipped_moves);
+				if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
+					/*
+					 * The display is off and a tap is to wake it. The lock button is what wakes it here:
+					 * press it for the finger, and keep the rest of this touch to ourselves.
+					 */
+					struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+
+					send_button(buttons, &press);
+					press.type = HAKIOS_BUTTON_UP;
+					send_button(buttons, &press);
+					waking |= 1u << (t.finger & 31);
+				} else if (waking & (1u << (t.finger & 31))) {
+					if (t.type == HAKIOS_TOUCH_UP) {
+						waking &= ~(1u << (t.finger & 31));
+					}
+				} else {
+					send_touch(screen, &t);
+					if (touch_latency) {
+						say("tl: i %u posted %llu read %llu sent %llu (%u of %u read, %u moves skipped so far)\n", t.type,
+						    micros(t.time), micros(read_at), micros(mach_absolute_time()), k + 1, n, skipped_moves);
+					}
 				}
 			}
 		}

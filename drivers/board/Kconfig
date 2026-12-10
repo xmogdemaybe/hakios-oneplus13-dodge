@@ -219,6 +219,16 @@ config ADRENO_A6XX
 	  The GPU's clocks, GMU, zap shader and rings, and the service Darwin's Metal stand-in draws through
 	  (board/adreno.c, the board's "gpu-a660", gpu=1).
 
+config ADRENO_A8XX
+	bool "Adreno 830 GPU (SM8750): started, and Metal's device for Darwin"
+	default y
+	select QCOM_SCM
+	select QCOM_SMMU
+	select QCOM_RPMH
+	help
+	  SM8750 Adreno 830 bring-up, GMU/HFI, PAS 13 zap shader and HakiosGPU dispatch
+	  (board/adreno8/, the board's "gpu-a830", adreno8=23 adreno8_keep=1).
+
 config WIFI_WCN6750
 	bool "WCN6750 Wi-Fi on the SoC's Wi-Fi DSP"
 	default y

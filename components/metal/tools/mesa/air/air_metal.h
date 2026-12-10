@@ -223,6 +223,8 @@ void rwa_texture_destroy(struct rwa_texture *texture);
  */
 struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_format, char *why,
                                      size_t why_size);
+void rwa_texture_set_swizzle(struct rwa_texture *texture, unsigned r, unsigned g,
+                             unsigned b, unsigned a);
 struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
 					     const struct rwa_texture_shape *shape,
 					     int surface_id, unsigned offset,
@@ -1467,6 +1469,13 @@ struct rwa_draw {
 	unsigned fill_mode;
 	unsigned depth_clamp;
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+
+	/*
+	 * Constant blend colour (-setBlendColorRed:green:blue:alpha:), at the END of the
+	 * struct so that nothing before it moves. Used by MTLBlendFactorBlendColor /
+	 * OneMinusBlendColor / BlendAlpha / OneMinusBlendAlpha.
+	 */
+	float blend_color[4];
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

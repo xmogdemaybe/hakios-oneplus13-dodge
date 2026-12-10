@@ -4628,16 +4628,18 @@ translate_cmp(struct air_ctx *c, const struct air_inst *in)
    }
    nir_def *res;
    switch (in->sub) {
-   /* NaN never appears in these shaders (nnan is set on every one), so the
-    * ordered and unordered forms of a comparison are the same comparison;
-    * what differs is only the answer when an operand is NaN.
-    */
-   case AIR_FCMP_OEQ: case AIR_FCMP_UEQ: res = nir_feq(&c->b, x, y); break;
-   case AIR_FCMP_ONE: case AIR_FCMP_UNE: res = nir_fneu(&c->b, x, y); break;
-   case AIR_FCMP_OGT: case AIR_FCMP_UGT: res = nir_flt(&c->b, y, x); break;
-   case AIR_FCMP_OGE: case AIR_FCMP_UGE: res = nir_fge(&c->b, x, y); break;
-   case AIR_FCMP_OLT: case AIR_FCMP_ULT: res = nir_flt(&c->b, x, y); break;
-   case AIR_FCMP_OLE: case AIR_FCMP_ULE: res = nir_fge(&c->b, y, x); break;
+   case AIR_FCMP_OEQ: res = nir_feq(&c->b, x, y); break;
+   case AIR_FCMP_UEQ: res = nir_inot(&c->b, nir_ior(&c->b, nir_flt(&c->b, x, y), nir_flt(&c->b, y, x))); break;
+   case AIR_FCMP_ONE: res = nir_ior(&c->b, nir_flt(&c->b, x, y), nir_flt(&c->b, y, x)); break;
+   case AIR_FCMP_UNE: res = nir_fneu(&c->b, x, y); break;
+   case AIR_FCMP_OGT: res = nir_flt(&c->b, y, x); break;
+   case AIR_FCMP_UGT: res = nir_inot(&c->b, nir_fge(&c->b, y, x)); break;
+   case AIR_FCMP_OGE: res = nir_fge(&c->b, x, y); break;
+   case AIR_FCMP_UGE: res = nir_inot(&c->b, nir_flt(&c->b, x, y)); break;
+   case AIR_FCMP_OLT: res = nir_flt(&c->b, x, y); break;
+   case AIR_FCMP_ULT: res = nir_inot(&c->b, nir_fge(&c->b, x, y)); break;
+   case AIR_FCMP_OLE: res = nir_fge(&c->b, y, x); break;
+   case AIR_FCMP_ULE: res = nir_inot(&c->b, nir_flt(&c->b, y, x)); break;
    case AIR_FCMP_ORD: res = nir_iand(&c->b, nir_feq(&c->b, x, x), nir_feq(&c->b, y, y)); break;
    case AIR_FCMP_UNO: res = nir_ior(&c->b, nir_fneu(&c->b, x, x), nir_fneu(&c->b, y, y)); break;
    case AIR_FCMP_FALSE: res = nir_imm_false(&c->b); break;

@@ -8,7 +8,7 @@
 	soc = "sm8750";
 
 	// Start minimal; add touch-synaptics, adsp, etc. as each driver is ported.
-	features = "buttons-pmic", "touch-synaptics", "wifi-wcn7850", "battery-adsp", "haptic-pmih010x", "slider-ak09970";
+	features = "buttons-pmic", "touch-synaptics", "wifi-wcn7850", "battery-adsp", "haptic-pmih010x", "slider-ak09970", "gpu-a830";
 
 	adsp {
 		firmware = "fw";

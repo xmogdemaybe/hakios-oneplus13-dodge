@@ -16,10 +16,11 @@
 | --- | --- | --- |
 | **CPU (8 ядер)** | Работает | Все 8 ядер SM8750 онлайн (`0 100 200 300 400 500 10000 10100`), GICv3 redistributor stride `0x40000` |
 | **RAM** | Работает | `~9.0 GiB` (`MAX_MEM_SIZE = 0x240000000`, `9215 MiB` / `5965 MiB` `sane_size` после ramdisk) без `ARM_LARGE_MEMORY` (`BOOTSTRAP_TABLE_SIZE * 32`, `ZONE_MAP_VA_SIZE = 16 GiB`) |
-| **Дисплей и подсветка** | Работает | `1440×3168` (`fb_base = 0xfc800000`), софт-рендер (`gpu=0`), аппаратная подсветка DCS `0x51` (`8..3515`) + ползунок в Настройках/Пункте управления (`components/brightness/inject_brightness.c`) |
-| **Тачскрин** | Работает | Synaptics S3910 (SPI SE4 CS 0), `0` битых отчётов (`bad=0`) |
+| **Дисплей и подсветка** | Работает | `1440×3168` (`fb_base = 0xfc800000`), аппаратный рендер Adreno 830 + Metal (`feat/gpu-adreno8-metal`) или фолбэк софт-рендер (`gpu=0`), аппаратная подсветка DCS `0x51` (`8..3515`) + ползунок в Настройках/Пункте управления (`components/brightness/inject_brightness.c`) |
+| **GPU Adreno 830 + Metal (`adreno8=23 metal=1`)** | Работает (`feat/gpu-adreno8-metal`) | `drivers/board/adreno8/` + Mesa 26.2.5 (`fd6`/`ir3` + `air`, `components/metal/tools/mesa26/a830.patch`) + `HakiosMetal`: аппаратно ускоренный UI (`45–60 FPS`), стабильные Safari / Настройки / Библиотека приложений, `0` гонок и таймаутов HFI (`logs/ios26_metal_gpu_final.log`) |
+| **Тачскрин** | Работает | Synaptics S3910 (SPI SE4 CS 0), `0` битых отчётов (`bad=0`), переживает сон/пробуждение экрана |
 | **Кнопки** | Работает | SPMI v7 (`channel 581` PON, `channel 610` GPIO6, `buttons_swap=1`), `0` ошибок при одновременной работе с тачем |
-| **iOS 26 UI (`SpringBoard` / `backboardd`)** | Работает | `system26-prune.apfs` (`3.05 GiB`), патчи `inject*.c` под `23G90`, `0` крашей `backboardd`, Safari открывается и работает |
+| **iOS 26 UI (`SpringBoard` / `backboardd`)** | Работает | `system26-prune-metal.apfs` (`--prune --metal`, или `system26-prune.apfs` `3.05 GiB` для `gpu=0`), патчи `inject*.c` под `23G90`, `0` крашей `backboardd`, стабильные Safari / Настройки / Библиотека приложений |
 | **Wi-Fi (`WCN7850` / `peach_v2`)** | Работает | `ath12k.o` + `mhi` lease handoff; автоматический bring-up в `oem run` за ~`0.16 с` (`wififw`), iOS 26 `908`-байтный `ASSOCIATE`, прерывание скана при Join, автоподключение через `fw/network`, DHCP (`en0`), проверен трафик в Safari (`2.4 ГГц`) |
 | **SSH и SCP по Wi-Fi** | Работает | `dropbear` + `mksh` (`/hakios/bin/sh`) + `scp`, авторизация только по Ed25519-ключам |
 | **Battery / ADSP (`batt_dsp=4`)** | Работает | `drivers/board/battery_adsp.c` + `drivers/iokit/BoardBattery.cpp`: SM8750 `PAS 36` (`adsp_dtb`) + `PAS 1` (`adsp`, `/fw` из `ADSP_FW`, 64-битный `pas_load()` за ~`2.3 с` вместо `17.3 с`, `batt_dsp_wait=0` с ожиданием `/fw`, первый опрос на `+5.0 с` после `launchd`), `SMP2P`, `GLINK` (`IPCRTR`, `adsp_apps`, `PMIC_RTR_ADSP_APPS`), `QRTR`, `GPR`, read-only опрос OPlus PMIC + `ChargerData` (зелёная индикация зарядки в Настройки → Аккумулятор) и чистый перезапуск ADSP при повторном `oem run` |
@@ -27,15 +28,24 @@
 | **Алерт-слайдер (`AK09970`, `slider=1 slider_power=1`)** | Работает | `drivers/board/slider_ak09970.inc` + `arch/arm64/boot/src/op13_wifi/op13_slider_rpmh.h` (`pm_humu_l1` / `0x40700`, `1800 mV`) + `inject.c` + `inject_sb.c`: 3 положения (Звонок / Без звука / Не беспокоить), быстрая готовность UI в `SpringBoard` (`23G90`, `+1.8 с` вместо 20 с таймера), нативный HUD с иконкой луны для DND и системный `DNDModeAssertionService` (`donotdisturbd`) с XPC-ретраями |
 | **Возврат / ребут** | Работает | `loader_return_after` возвращает управление в `xnuloader` с дампом лога (`oem logdump`); `fastboot reboot` (`PSCI_SYSTEM_RESET`) перезагружает в Android |
 
+### Известные проблемы (Known Issues — `feat/gpu-adreno8-metal`)
+
+Ниже перечислены известные визуальные артефакты текущего GPU/Metal-среза (запланированы на следующий полировочный коммит):
+
+- Едва заметная микропунктирная диагональ под 45° на части векторных иконок (`primitive_coverage`: `discard_fragment` + `fwidth` → `OPC_KILL`).
+- Отсутствуют белые SF Symbols в нескольких строках **Настроек** и контур батареи в статус-баре.
+- Периодическая инверсия светлого/тёмного контраста Liquid Glass и статус-бара на чёрном фоне (`MobileTimer` / выборка яркости фона).
+- Пустые белые карточки виджетов в Today View при сборке образа с флагом `--prune` (из-за вырезанных приложений-провайдеров в `PRUNED_APPS`).
+
 ### Что осталось портировать
 
 #### А. Ускоряемый порт за счёт донорских форков SM8750 / iOS 26 + базы `hakios_devices_dodge`
 
-Большинство оставшихся драйверов **существенно проще портировать и приблизить к нативной работе**, потому что в активных форках уже есть готовый слой именно под **SM8750 и iOS 26.6.2 (`xnu-12377`)** — прежде всего форк Redmi K90 (`iola1999` / `annibale`, тот же SoC SM8750, GPU Adreno 830, Wi-Fi/BT WCN7850 и та же версия iOS 26.6.2), а также `Filarh` (оптимизации Metal) и `telegdyd` (сон ядер / RPMh). Это экономит месяцы адаптации KPI/IOKit/Skywalk под XNU-12377, но **аппаратные параметры платы OnePlus 13** (усилители, прошивки, тайминги, пины/клоки) нужно брать строго из `hakios_devices_dodge` (`a13be6f`, iOS 16.5):
+Большинство оставшихся драйверов **существенно проще портировать и приблизить к нативной работе**, потому что в активных форках уже есть готовый слой именно под **SM8750 и iOS 26.6.2 (`xnu-12377`)** — прежде всего форк Redmi K90 (`iola1999` / `annibale`, тот же SoC SM8750, GPU Adreno 830, Wi-Fi/BT WCN7850 и та же версия iOS 26.6.2), референс **Xiaomi 15 (`dada`, SM8750 / Adreno 830)**, а также `Filarh` (оптимизации Metal) и `telegdyd` (сон ядер / RPMh). Это экономит месяцы адаптации KPI/IOKit/Skywalk под XNU-12377, но **аппаратные параметры платы OnePlus 13** (усилители, прошивки, тайминги, пины/клоки) нужно брать строго из `hakios_devices_dodge` (`a13be6f`, iOS 16.5):
 
 | Компонент | Что уже есть / как переносится |
 | --- | --- |
-| **GPU Adreno 830 + Metal (`METAL=1`)** | Каркас iOS 26 (`adreno8/` + `annibalemetal.m` + 14-step DVFS) из `iola1999`, затем оптимизации (`setCull`, HSR, planar `IOSurface`) из `Filarh`, с прошивками `fw-gpu/` и клок/GDSC-кворками OP13 из `hakios_devices_dodge` (`~0.3 GiB` в системном образе) |
+| **Оптимизации GPU / Metal (полировка)** | Базовый стек Adreno 830 + Mesa 26.2.5 + `HakiosMetal` уже работает на `feat/gpu-adreno8-metal` (`45–60 FPS`); далее — фикс перечисленных выше визуальных багов и перенос оптимизаций (`setCull`, HSR, planar `IOSurface`) из `Filarh` |
 | **Аудио (`AudioReach` + `AW88230`)** | Слой iOS 26 AudioReach / SMMU / `lowdma` / `mic` / `guard` из `iola1999`, но усилители — **строго `AW88230`** из `hakios_devices_dodge` (не `TFA986x` из K90). При интеграции задать **безопасную стартовую громкость `0%` (mute) или `1%`**, чтобы при отладке на проводе динамики не стартовали на высокой громкости |
 | **Bluetooth (`WCN7850`, UART SE14 H4)** | Слой iOS 26 Skywalk (`annibale_bt_*`) из `iola1999` + прошивки `fw-bt/` (`peach`/`peach_v2`) и питание `pcie_bt_en` из `hakios_devices_dodge` |
 | **Видеодекодер Iris VPU** | Общий блок SM8750 (`annibale_iris.c` / HFI Gen2) + `fw-video/vpu35_4v.mbn` из `hakios_devices_dodge` |
@@ -60,11 +70,11 @@
 | Путь | Назначение |
 | --- | --- |
 | `arch/arm64/boot/` | UEFI-загрузчик `xnuloader` (`loader.c`, `src/run.c`, `src/commands.c`, `src/op13_wifi/`, `mkpayload.py`, `mkboot.py`) и DTS плат (`boot/dts/dodge/{board.dts,soc.dtsi}`) |
-| `drivers/board/` | Драйверы периферии (`wifi.c`, `mhi*.c`, `lx.c`, `sta.c`, `apple80211.c`, `battery_adsp.c`, `haptic_pmih.inc`, `slider_ak09970.inc`, `synaptics.c`, `buttons.c`, `backlight.c`, `spmi.h` и др.) |
-| `drivers/iokit/` | IOKit-обвязка (`BoardBattery.cpp` с `ChargerData` для iOS 26 и др.) |
+| `drivers/board/` | Драйверы периферии (`adreno8/`, `wifi.c`, `mhi*.c`, `lx.c`, `sta.c`, `apple80211.c`, `battery_adsp.c`, `haptic_pmih.inc`, `slider_ak09970.inc`, `synaptics.c`, `buttons.c`, `backlight.c`, `spmi.h` и др.) |
+| `drivers/iokit/` | IOKit-обвязка (`BoardGPU.cpp`, `BoardBattery.cpp` с `ChargerData` для iOS 26 и др.) |
 | `include/board/` | Общие заголовки между ядром, драйверами и `ath12k.o` |
 | `kernel/` | Скрипты сборки ядра (`build.sh`, `assemble.sh`, `export.sh`, `verify.sh`, патчи XNU) и `kernel/ath12k/build.sh` (сборка `ath12k.o` из `hakios_devices_dodge`) |
-| `components/` | Юзерленд-инжекты под iOS (`brightness/`, `statusbar/`, `tweaks/`, `metal/`, `store/` и т.д.) |
+| `components/` | Юзерленд-инжекты под iOS (`brightness/`, `statusbar/`, `tweaks/`, `metal/` включая `tools/mesa26/a830.patch`, `mk-mesa26-linux.sh`, `mk-metal-linux.sh`, `store/` и т.д.) |
 | `darwin/` | Сборка рамдиска и системного образа iOS 26/27 (`darwin/userland/inj26.sh`, `darwin/userland/root26-darwin.sh`, `darwin/userland/ssh.sh`, `darwin/userland/rc.jobs.ssh`, `darwin/tools/mkimage26.py`, `darwin/tools/dodge-run.sh`) |
 | `firmware/` | Локальные приватные файлы устройства (`firmware/dodge/fw/network` — в `.gitignore`) |
 | `fs/`, `crypto/`, `security/`, `init/`, `lib/` | APFS/ramfs, криптография/AMFI-заглушки, `init`/`stage0` |
@@ -228,6 +238,7 @@ $FB reboot
 - `dodge-ios26-23G90-stage1-8core` (`ca8fa8a4`) — Stage 1 (8 ядер, дисплей/подсветка, тач, кнопки, `SpringBoard`).
 - `dodge-ios26-23G90-stage2-wifi-ssh` (`475f93b4`) — Stage 2 + 3 (Wi-Fi `WCN7850`/`ath12k` + авто-bringup + SSH).
 - `common` — `~9.0 GiB` RAM, Battery / ADSP (`batt_dsp=4`, `ChargerData`), Хаптик (`PMIH010x`, `haptic=4`) и Алерт-слайдер (`AK09970`, `slider=1 slider_power=1`).
+- `feat/gpu-adreno8-metal` — стабилизация GPU Adreno 830 + Metal (Mesa 26.2.5 `fd6`/`ir3` + `air` + `HakiosMetal`, `45–60 FPS`, `0` гонок/таймаутов HFI в `logs/ios26_metal_gpu_final.log`, живой тач после сна/пробуждения, Wi-Fi + Dropbear SSH).
 - Подробности оригинального проекта HakiOS см. в [Documentation/](Documentation/) и [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Лицензия

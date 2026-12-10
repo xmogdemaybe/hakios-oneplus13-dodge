@@ -46,6 +46,7 @@ extern void gic_v3_irq_cpu_shutdown(void);
 void loader_log_putc(char c);
 void loader_return(void);
 extern void hakios_adreno_quiesce(void);
+extern void adreno8_return_quiesce(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_adreno_minute(void);
 extern void hakios_wifi_stop(void);
@@ -60,6 +61,7 @@ extern void hakios_ddr_quiesce(void);
 extern void hakios_haptic_quiesce(void);
 extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
+extern void hakios_synaptics_quiesce(void);
 extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
 extern void hakios_torch_quiesce(void);
@@ -619,6 +621,7 @@ loader_return(void)
 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+	adreno8_return_quiesce();      /* A830 GMU back in reset and its translation off without parking */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	hakios_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
 	hakios_adsp_quiesce();         /* nor the audio DSP */
@@ -628,6 +631,7 @@ loader_return(void)
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
+	hakios_synaptics_quiesce();    /* the Synaptics S3910 polling stopped and the chip held in reset */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */

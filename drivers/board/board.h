@@ -73,6 +73,7 @@ enum {
 	HAKIOS_HAS_BATTERY_ADSP    = 1u << 25,  /* SM8750 audio DSP + PMIC GLINK battery manager (board/battery_adsp.c) */
 	HAKIOS_HAS_HAPTIC_PMIH010X = 1u << 26,  /* Qualcomm PMIH010x hv-haptics LRA over SPMI v7 (board/haptic_pmih.inc) */
 	HAKIOS_HAS_SLIDER_AK09970  = 1u << 27,  /* AK09970 alert slider on GPIO80/81 (board/slider_ak09970.inc) */
+	HAKIOS_HAS_GPU_A830        = 1u << 28,  /* SM8750 Adreno 830 GPU (board/adreno8/) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */

@@ -27,8 +27,9 @@ MKSH_SHA256=77ae1665a337f1c48c61d6b961db3e52119b38e58884d1c89684af31f87bc506
 MKSH_URL=http://www.mirbsd.org/MirOS/dist/mir/mksh/$MKSH.tgz
 KEYS=${SSH_KEYS:-$(cd "$IOS_REPO/.." && pwd)/ssh}
 
+SSH_OBJ=${SSH_OBJ:-$IOS/obj-ssh}
 W=$XNUDEPS/build/ssh
-mkdir -p "$W" "$OBJ"
+mkdir -p "$W" "$SSH_OBJ"
 fetch() { # fetch URL SHA256 FILE
 	if [ ! -f "$W/$3" ]; then
 		curl -sfL --max-time 300 -o "$W/$3.part" "$1" || { echo "ssh.sh: could not download $1" >&2; exit 1; }
@@ -76,7 +77,7 @@ EOF
 		make -s PROGRAMS="dropbear scp" -j"$(nproc)" >> ../phone.log 2>&1) || { tail -20 phone.log >&2; exit 1; }
 )
 for p in dropbear scp; do
-	pac_strip "$W/dropbear/phone/$p" "$OBJ/$p"
+	pac_strip "$W/dropbear/phone/$p" "$SSH_OBJ/$p"
 done
 
 # ---- mksh: /hakios/bin/sh -----------------------------------------------------------------------------
@@ -84,18 +85,18 @@ rm -rf "$W/mksh"
 mkdir -p "$W/mksh"
 tar -xzf "$W/$MKSH.tgz" -C "$W/mksh" --strip-components=1
 (cd "$W/mksh" && CC="$CROSS" CFLAGS=-O2 TARGET_OS=Darwin sh Build.sh -r > build.log 2>&1) || { tail -20 "$W/mksh/build.log" >&2; exit 1; }
-pac_strip "$W/mksh/mksh" "$OBJ/sh"
+pac_strip "$W/mksh/mksh" "$SSH_OBJ/sh"
 
 # ---- the keys, when this machine has them ----------------------------------------------------------------
-rm -rf "$OBJ/ssh-keys"
+rm -rf "$SSH_OBJ/ssh-keys"
 if [ -f "$KEYS/authorized_keys" ] && [ -f "$KEYS/ssh_host_ed25519_key" ]; then
-	mkdir -p "$OBJ/ssh-keys"
-	cp "$KEYS/authorized_keys" "$OBJ/ssh-keys/authorized_keys"
-	"$W/dropbear/host/dropbearconvert" openssh dropbear "$KEYS/ssh_host_ed25519_key" "$OBJ/ssh-keys/dropbear_ed25519_host_key" > /dev/null
+	mkdir -p "$SSH_OBJ/ssh-keys"
+	cp "$KEYS/authorized_keys" "$SSH_OBJ/ssh-keys/authorized_keys"
+	"$W/dropbear/host/dropbearconvert" openssh dropbear "$KEYS/ssh_host_ed25519_key" "$SSH_OBJ/ssh-keys/dropbear_ed25519_host_key" > /dev/null
 	echo "  ssh: keys from $KEYS"
 else
 	echo "  ssh: no $KEYS/authorized_keys and ssh_host_ed25519_key: the server is built, and nobody can log in" >&2
 fi
 for p in dropbear scp sh; do
-	echo "  $p: $(file -b "$OBJ/$p" | cut -c1-50), $(stat -c %s "$OBJ/$p") bytes"
+	echo "  $p: $(file -b "$SSH_OBJ/$p" | cut -c1-50), $(stat -c %s "$SSH_OBJ/$p") bytes"
 done

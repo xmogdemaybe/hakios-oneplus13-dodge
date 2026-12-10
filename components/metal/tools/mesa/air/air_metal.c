@@ -135,6 +135,8 @@ struct rwa_device {
    /* ... and a 1x1 texture for the texture slots nothing was bound to (null_view) */
    struct pipe_resource *null_res;
    struct pipe_sampler_view *null_view;
+   /* ... and a 64 KiB zero buffer for read-only buffer slots nothing was bound to */
+   struct pipe_resource *null_buf;
 
    /* Whether this is the rasterizer in plain C rather than the Adreno. Kept because one
     * refusal has to name it: a software screen HAS a resource_from_handle, and it is the
@@ -246,6 +248,8 @@ struct rwa_texture {
     * lenient one.
     */
    bool shader_read, shader_write;
+   bool has_swizzle;
+   unsigned char swizzle[4];        /* enum pipe_swizzle when has_swizzle is true */
 };
 
 /* the format a texture is read and drawn in: a view's own, or the resource's */
@@ -1723,6 +1727,7 @@ rwa_device_close(struct rwa_device *device)
    if (device->null_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->null_sampler);
    pipe_resource_reference(&device->null_res, NULL);
+   pipe_resource_reference(&device->null_buf, NULL);
    device->pipe->destroy(device->pipe);
    device->screen->destroy(device->screen);
    free(device);
@@ -1998,6 +2003,63 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
    { 123, "MTLPixelFormatRGBA32Uint",      PIPE_FORMAT_R32G32B32A32_UINT },
    { 124, "MTLPixelFormatRGBA32Sint",      PIPE_FORMAT_R32G32B32A32_SINT },
    { 125, "MTLPixelFormatRGBA32Float",     PIPE_FORMAT_R32G32B32A32_FLOAT },
+
+   /* Block-compressed formats (sampled only). */
+   { 170, "MTLPixelFormatEAC_R11Unorm",    PIPE_FORMAT_ETC2_R11_UNORM },
+   { 172, "MTLPixelFormatEAC_R11Snorm",    PIPE_FORMAT_ETC2_R11_SNORM },
+   { 174, "MTLPixelFormatEAC_RG11Unorm",   PIPE_FORMAT_ETC2_RG11_UNORM },
+   { 176, "MTLPixelFormatEAC_RG11Snorm",   PIPE_FORMAT_ETC2_RG11_SNORM },
+   { 178, "MTLPixelFormatEAC_RGBA8",       PIPE_FORMAT_ETC2_RGBA8 },
+   { 179, "MTLPixelFormatEAC_RGBA8_sRGB",  PIPE_FORMAT_ETC2_SRGBA8 },
+   { 180, "MTLPixelFormatETC2_RGB8",       PIPE_FORMAT_ETC2_RGB8 },
+   { 181, "MTLPixelFormatETC2_RGB8_sRGB",  PIPE_FORMAT_ETC2_SRGB8 },
+   { 182, "MTLPixelFormatETC2_RGB8A1",     PIPE_FORMAT_ETC2_RGB8A1 },
+   { 183, "MTLPixelFormatETC2_RGB8A1_sRGB", PIPE_FORMAT_ETC2_SRGB8A1 },
+
+   { 186, "MTLPixelFormatASTC_4x4_sRGB",   PIPE_FORMAT_ASTC_4x4_SRGB },
+   { 187, "MTLPixelFormatASTC_5x4_sRGB",   PIPE_FORMAT_ASTC_5x4_SRGB },
+   { 188, "MTLPixelFormatASTC_5x5_sRGB",   PIPE_FORMAT_ASTC_5x5_SRGB },
+   { 189, "MTLPixelFormatASTC_6x5_sRGB",   PIPE_FORMAT_ASTC_6x5_SRGB },
+   { 190, "MTLPixelFormatASTC_6x6_sRGB",   PIPE_FORMAT_ASTC_6x6_SRGB },
+   { 192, "MTLPixelFormatASTC_8x5_sRGB",   PIPE_FORMAT_ASTC_8x5_SRGB },
+   { 193, "MTLPixelFormatASTC_8x6_sRGB",   PIPE_FORMAT_ASTC_8x6_SRGB },
+   { 194, "MTLPixelFormatASTC_8x8_sRGB",   PIPE_FORMAT_ASTC_8x8_SRGB },
+   { 195, "MTLPixelFormatASTC_10x5_sRGB",  PIPE_FORMAT_ASTC_10x5_SRGB },
+   { 196, "MTLPixelFormatASTC_10x6_sRGB",  PIPE_FORMAT_ASTC_10x6_SRGB },
+   { 197, "MTLPixelFormatASTC_10x8_sRGB",  PIPE_FORMAT_ASTC_10x8_SRGB },
+   { 198, "MTLPixelFormatASTC_10x10_sRGB", PIPE_FORMAT_ASTC_10x10_SRGB },
+   { 199, "MTLPixelFormatASTC_12x10_sRGB", PIPE_FORMAT_ASTC_12x10_SRGB },
+   { 200, "MTLPixelFormatASTC_12x12_sRGB", PIPE_FORMAT_ASTC_12x12_SRGB },
+
+   { 204, "MTLPixelFormatASTC_4x4_LDR",    PIPE_FORMAT_ASTC_4x4 },
+   { 205, "MTLPixelFormatASTC_5x4_LDR",    PIPE_FORMAT_ASTC_5x4 },
+   { 206, "MTLPixelFormatASTC_5x5_LDR",    PIPE_FORMAT_ASTC_5x5 },
+   { 207, "MTLPixelFormatASTC_6x5_LDR",    PIPE_FORMAT_ASTC_6x5 },
+   { 208, "MTLPixelFormatASTC_6x6_LDR",    PIPE_FORMAT_ASTC_6x6 },
+   { 210, "MTLPixelFormatASTC_8x5_LDR",    PIPE_FORMAT_ASTC_8x5 },
+   { 211, "MTLPixelFormatASTC_8x6_LDR",    PIPE_FORMAT_ASTC_8x6 },
+   { 212, "MTLPixelFormatASTC_8x8_LDR",    PIPE_FORMAT_ASTC_8x8 },
+   { 213, "MTLPixelFormatASTC_10x5_LDR",   PIPE_FORMAT_ASTC_10x5 },
+   { 214, "MTLPixelFormatASTC_10x6_LDR",   PIPE_FORMAT_ASTC_10x6 },
+   { 215, "MTLPixelFormatASTC_10x8_LDR",   PIPE_FORMAT_ASTC_10x8 },
+   { 216, "MTLPixelFormatASTC_10x10_LDR",  PIPE_FORMAT_ASTC_10x10 },
+   { 217, "MTLPixelFormatASTC_12x10_LDR",  PIPE_FORMAT_ASTC_12x10 },
+   { 218, "MTLPixelFormatASTC_12x12_LDR",  PIPE_FORMAT_ASTC_12x12 },
+
+   { 222, "MTLPixelFormatASTC_4x4_HDR",    PIPE_FORMAT_ASTC_4x4_FLOAT },
+   { 223, "MTLPixelFormatASTC_5x4_HDR",    PIPE_FORMAT_ASTC_5x4_FLOAT },
+   { 224, "MTLPixelFormatASTC_5x5_HDR",    PIPE_FORMAT_ASTC_5x5_FLOAT },
+   { 225, "MTLPixelFormatASTC_6x5_HDR",    PIPE_FORMAT_ASTC_6x5_FLOAT },
+   { 226, "MTLPixelFormatASTC_6x6_HDR",    PIPE_FORMAT_ASTC_6x6_FLOAT },
+   { 228, "MTLPixelFormatASTC_8x5_HDR",    PIPE_FORMAT_ASTC_8x5_FLOAT },
+   { 229, "MTLPixelFormatASTC_8x6_HDR",    PIPE_FORMAT_ASTC_8x6_FLOAT },
+   { 230, "MTLPixelFormatASTC_8x8_HDR",    PIPE_FORMAT_ASTC_8x8_FLOAT },
+   { 231, "MTLPixelFormatASTC_10x5_HDR",   PIPE_FORMAT_ASTC_10x5_FLOAT },
+   { 232, "MTLPixelFormatASTC_10x6_HDR",   PIPE_FORMAT_ASTC_10x6_FLOAT },
+   { 233, "MTLPixelFormatASTC_10x8_HDR",   PIPE_FORMAT_ASTC_10x8_FLOAT },
+   { 234, "MTLPixelFormatASTC_10x10_HDR",  PIPE_FORMAT_ASTC_10x10_FLOAT },
+   { 235, "MTLPixelFormatASTC_12x10_HDR",  PIPE_FORMAT_ASTC_12x10_FLOAT },
+   { 236, "MTLPixelFormatASTC_12x12_HDR",  PIPE_FORMAT_ASTC_12x12_FLOAT },
 
    /* Depth and stencil. These are in the same table because a depth texture is a
     * texture (air_metal.h) and every caller asks for one the same way; what the format
@@ -2478,6 +2540,15 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    if (depth_stencil)
       write = false;
 
+   bool compressed = util_format_is_compressed(fmt->pipe);
+   if (compressed && (usage & (RWA_USAGE_SHADER_WRITE | RWA_USAGE_RENDER_TARGET))) {
+      say(why, why_size, "a %s of %s with shader-write or render-target usage: block-compressed "
+                         "formats are sampled only", type_name, fmt->name);
+      return NULL;
+   }
+   if (compressed)
+      write = false;
+
    unsigned bind = (read ? PIPE_BIND_SAMPLER_VIEW : 0) |
                    (write ? PIPE_BIND_SHADER_IMAGE : 0) |
                    ((usage & RWA_USAGE_RENDER_TARGET) || (depth_stencil && !usage)
@@ -2493,7 +2564,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * (VTMTSComputeFunction1x1) writes the IOSurface textures its CVMetalTextureCache made
     * with ShaderRead only, Apple's own GPUs do not hold it to the flag, and refusing it was
     * the wallpaper's whole frame (MercuryPoster, run glass29). */
-   if (import && !write && !multisample && !depth_stencil &&
+   if (import && !write && !multisample && !depth_stencil && !compressed &&
        device->screen->is_format_supported(device->screen, fmt->pipe, target, 0, 0,
                                            bind | PIPE_BIND_SHADER_IMAGE)) {
       write = true;
@@ -2726,6 +2797,43 @@ rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t 
    return t;
 }
 
+static enum pipe_swizzle
+mtl_swizzle_to_pipe(unsigned s, unsigned fallback)
+{
+   switch (s) {
+   case 0: return PIPE_SWIZZLE_0;    /* MTLTextureSwizzleZero */
+   case 1: return PIPE_SWIZZLE_1;    /* MTLTextureSwizzleOne */
+   case 2: return PIPE_SWIZZLE_X;    /* MTLTextureSwizzleRed */
+   case 3: return PIPE_SWIZZLE_Y;    /* MTLTextureSwizzleGreen */
+   case 4: return PIPE_SWIZZLE_Z;    /* MTLTextureSwizzleBlue */
+   case 5: return PIPE_SWIZZLE_W;    /* MTLTextureSwizzleAlpha */
+   default: return (enum pipe_swizzle)fallback;
+   }
+}
+
+void
+rwa_texture_set_swizzle(struct rwa_texture *texture, unsigned r, unsigned g,
+                        unsigned b, unsigned a)
+{
+   if (!texture)
+      return;
+   bool is_identity = (r == 2 && g == 3 && b == 4 && a == 5);
+   unsigned char next[4] = {
+      (unsigned char)mtl_swizzle_to_pipe(r, PIPE_SWIZZLE_X),
+      (unsigned char)mtl_swizzle_to_pipe(g, PIPE_SWIZZLE_Y),
+      (unsigned char)mtl_swizzle_to_pipe(b, PIPE_SWIZZLE_Z),
+      (unsigned char)mtl_swizzle_to_pipe(a, PIPE_SWIZZLE_W),
+   };
+   bool next_has = !is_identity;
+   if (texture->has_swizzle == next_has &&
+       (!next_has || memcmp(texture->swizzle, next, sizeof(next)) == 0))
+      return;
+   texture->has_swizzle = next_has;
+   memcpy(texture->swizzle, next, sizeof(next));
+   if (texture->view)
+      pipe_sampler_view_reference(&texture->view, NULL);
+}
+
 void
 rwa_texture_destroy(struct rwa_texture *texture)
 {
@@ -2819,8 +2927,7 @@ static bool
 caller_stride(const struct rwa_texture *texture, const struct pipe_box *box, size_t stride,
               size_t *out, char *why, size_t why_size)
 {
-   unsigned texel = util_format_get_blocksize(texture->res->format);
-   size_t least = (size_t)box->width * texel;
+   size_t least = util_format_get_stride(texture->res->format, box->width);
    if (stride == 0) {
       *out = least;
       return true;
@@ -2899,9 +3006,10 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
     * what -replaceRegion:...bytesPerRow:bytesPerImage: is given when bytesPerImage is
     * the obvious product.
     */
+   size_t layer_stride = row * util_format_get_nblocksy(texture->res->format, box.height);
    texture->device->pipe->texture_subdata(texture->device->pipe, texture->res, level,
                                           PIPE_MAP_WRITE, &box, bytes, row,
-                                          row * box.height);
+                                          layer_stride);
    return 0;
 }
 
@@ -2965,11 +3073,12 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
     * that a single memcpy would pass every test here and then tear on the phone, where
     * freedreno's pitch is aligned and softpipe's is not.
     */
-   size_t texel_row = (size_t)box.width * util_format_get_blocksize(texture->res->format);
+   size_t texel_row = util_format_get_stride(texture->res->format, box.width);
+   int block_rows = util_format_get_nblocksy(texture->res->format, box.height);
    uint8_t *dst = bytes;
    for (int z = 0; z < box.depth; z++)
-      for (int y = 0; y < box.height; y++)
-         memcpy(dst + ((size_t)z * box.height + y) * row,
+      for (int y = 0; y < block_rows; y++)
+         memcpy(dst + ((size_t)z * block_rows + y) * row,
                 map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride, texel_row);
 
    pipe->texture_unmap(pipe, xfer);
@@ -4646,6 +4755,28 @@ null_view(struct rwa_device *device)
    return device->null_view;
 }
 
+#define RWA_NULL_BUFFER_SIZE 0x10000
+
+static struct pipe_resource *
+null_buffer(struct rwa_device *device)
+{
+   if (!device->null_buf) {
+      struct pipe_resource *buf = pipe_buffer_create(
+         device->screen, PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER,
+         PIPE_USAGE_DEFAULT, RWA_NULL_BUFFER_SIZE);
+      if (!buf)
+         return NULL;
+      void *zeros = calloc(1, RWA_NULL_BUFFER_SIZE);
+      if (zeros) {
+         device->pipe->buffer_subdata(device->pipe, buf, PIPE_MAP_WRITE, 0,
+                                      RWA_NULL_BUFFER_SIZE, zeros);
+         free(zeros);
+      }
+      device->null_buf = buf;
+   }
+   return device->null_buf;
+}
+
 /* An empty sampler slot where a fragment shader may sample: Metal's MTLSamplerDescriptor
  * defaults, normalized. default_sampler is a compute read()'s and has UNNORMALIZED coordinates,
  * which a sample with a level of detail or a gradient must not meet -- the first draws of
@@ -4768,7 +4899,9 @@ check_bindings(const struct air_shader_info *info, const struct rwa_slot *slots,
 
          if (!member) {
             if (r->index >= bindings->buffer_count || !bindings->buffers[r->index]) {
-               say(why, why_size, "%s reads buffer %u and %u buffer%s bound", name,
+               if (!r->write)
+                  break; /* read-only slot left empty: null_buffer stands in (bind_stage) */
+               say(why, why_size, "%s writes buffer %u and %u buffer%s bound", name,
                    r->index, bindings->buffer_count,
                    bindings->buffer_count == 1 ? " was" : "s were");
                return -1;
@@ -5030,10 +5163,10 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          switch (r->kind) {
          case AIR_RESOURCE_DEVICE_BUFFER:
          case AIR_RESOURCE_CONSTANT_BUFFER:
-            b = bindings->buffers[r->index];
+            b = r->index < bindings->buffer_count ? bindings->buffers[r->index] : NULL;
             /* and Metal's own offset on it, which check_bindings has already judged */
-            if (direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
-                                     why_size) != 0)
+            if (b && direct_buffer_offset(r, bindings, table, table_count, name, &boffset, why,
+                                          why_size) != 0)
                return -1;
             break;
          case AIR_RESOURCE_TEXTURE:
@@ -5058,74 +5191,85 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                                "slots for", name, r->index, (unsigned)ARRAY_SIZE(sb));
             return -1;
          }
-         sb[r->index].buffer = b->res;
-         /* Metal's own `offset:`, for a member of a set and for a buffer argument
-          * alike, and an offset this GPU cannot fetch from has already been refused by
-          * name (buffer_offset_ok: a `device` buffer may be written, so the upload that
-          * serves a `constant` one would lose the writes). The SIZE is what is left of
-          * the buffer after the offset, so a shader reading past its own block reads
-          * past its binding rather than into the next one.
-          */
-         sb[r->index].buffer_offset = (unsigned)boffset;
-         sb[r->index].buffer_size = b->size - MIN2(b->size, boffset);
-         /*
-          * A `device` buffer the shader only READS, at an offset this GPU cannot fetch
-          * from: a copy of what is after the offset, in a buffer of its own, is bound
-          * instead. Read-only, nothing written to the copy is lost -- the reason the
-          * written ones stay refused (buffer_offset_ok). The window server's VfxXgh reads
-          * its vertices this way, at offsets like 2080 and 16336.
-          */
-         if (r->write && boffset % device->ssbo_offset_align != 0 &&
-             bound->num_back < ARRAY_SIZE(bound->back)) {
-            /* written as well: a copy made by the GPU (so it follows whatever the GPU wrote there
-             * before), bound, and copied back by unbind_stage once the shader has run */
-            size_t left = r->size ? MIN2((size_t)r->size, b->size - MIN2(b->size, boffset))
-                                  : b->size - MIN2(b->size, boffset);
-            struct pipe_resource *copy =
-               pipe_buffer_create(device->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
-                                  (unsigned)MAX2(left, 4));
-            if (!copy) {
-               say(why, why_size, "%s writes buffer %u at offset %zu, which this GPU cannot "
-                                  "fetch from, and no buffer could be made to copy it to",
-                   name, r->index, boffset);
+         if (!b) {
+            struct pipe_resource *nb = null_buffer(device);
+            if (!nb) {
+               say(why, why_size, "%s could not allocate null buffer for slot %u", name, r->index);
                return -1;
             }
-            if (left) {
-               struct pipe_box box;
-               u_box_1d((int)boffset, (int)left, &box);
-               pipe->resource_copy_region(pipe, copy, 0, 0, 0, 0, b->res, 0, &box);
-            }
-            sb[r->index].buffer = copy;
+            sb[r->index].buffer = nb;
             sb[r->index].buffer_offset = 0;
-            sb[r->index].buffer_size = (unsigned)left;
-            bound->back[bound->num_back].copy = copy;   /* (the reference is the list's) */
-            bound->back[bound->num_back].home = NULL;
-            pipe_resource_reference(&bound->back[bound->num_back].home, b->res);
-            bound->back[bound->num_back].offset = (unsigned)boffset;
-            bound->back[bound->num_back].size = (unsigned)left;
-            bound->num_back++;
-         } else if (!r->write && boffset % device->ssbo_offset_align != 0 && b->map) {
-            size_t left = r->size ? MIN2((size_t)r->size, b->size - MIN2(b->size, boffset))
-                                  : MIN2(b->size - MIN2(b->size, boffset), (size_t)RWA_UNSIZED_COPY);
-            struct pipe_resource *copy =
-               pipe_buffer_create(device->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM,
-                                  (unsigned)MAX2(left, 4));
-            if (!copy) {
-               say(why, why_size, "%s reads buffer %u at offset %zu, which this GPU cannot "
-                                  "fetch from, and no buffer could be made to copy it to",
-                   name, r->index, boffset);
-               return -1;
+            sb[r->index].buffer_size = RWA_NULL_BUFFER_SIZE;
+         } else {
+            sb[r->index].buffer = b->res;
+            /* Metal's own `offset:`, for a member of a set and for a buffer argument
+             * alike, and an offset this GPU cannot fetch from has already been refused by
+             * name (buffer_offset_ok: a `device` buffer may be written, so the upload that
+             * serves a `constant` one would lose the writes). The SIZE is what is left of
+             * the buffer after the offset, so a shader reading past its own block reads
+             * past its binding rather than into the next one.
+             */
+            sb[r->index].buffer_offset = (unsigned)boffset;
+            sb[r->index].buffer_size = b->size - MIN2(b->size, boffset);
+            /*
+             * A `device` buffer the shader only READS, at an offset this GPU cannot fetch
+             * from: a copy of what is after the offset, in a buffer of its own, is bound
+             * instead. Read-only, nothing written to the copy is lost -- the reason the
+             * written ones stay refused (buffer_offset_ok). The window server's VfxXgh reads
+             * its vertices this way, at offsets like 2080 and 16336.
+             */
+            if (r->write && boffset % device->ssbo_offset_align != 0 &&
+                bound->num_back < ARRAY_SIZE(bound->back)) {
+               /* written as well: a copy made by the GPU (so it follows whatever the GPU wrote there
+                * before), bound, and copied back by unbind_stage once the shader has run */
+               size_t left = r->size ? MIN2((size_t)r->size, b->size - MIN2(b->size, boffset))
+                                     : b->size - MIN2(b->size, boffset);
+               struct pipe_resource *copy =
+                  pipe_buffer_create(device->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
+                                     (unsigned)MAX2(left, 4));
+               if (!copy) {
+                  say(why, why_size, "%s writes buffer %u at offset %zu, which this GPU cannot "
+                                     "fetch from, and no buffer could be made to copy it to",
+                      name, r->index, boffset);
+                  return -1;
+               }
+               if (left) {
+                  struct pipe_box box;
+                  u_box_1d((int)boffset, (int)left, &box);
+                  pipe->resource_copy_region(pipe, copy, 0, 0, 0, 0, b->res, 0, &box);
+               }
+               sb[r->index].buffer = copy;
+               sb[r->index].buffer_offset = 0;
+               sb[r->index].buffer_size = (unsigned)left;
+               bound->back[bound->num_back].copy = copy;   /* (the reference is the list's) */
+               bound->back[bound->num_back].home = NULL;
+               pipe_resource_reference(&bound->back[bound->num_back].home, b->res);
+               bound->back[bound->num_back].offset = (unsigned)boffset;
+               bound->back[bound->num_back].size = (unsigned)left;
+               bound->num_back++;
+            } else if (!r->write && boffset % device->ssbo_offset_align != 0 && b->map) {
+               size_t left = r->size ? MIN2((size_t)r->size, b->size - MIN2(b->size, boffset))
+                                     : MIN2(b->size - MIN2(b->size, boffset), (size_t)RWA_UNSIZED_COPY);
+               struct pipe_resource *copy =
+                  pipe_buffer_create(device->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM,
+                                     (unsigned)MAX2(left, 4));
+               if (!copy) {
+                  say(why, why_size, "%s reads buffer %u at offset %zu, which this GPU cannot "
+                                     "fetch from, and no buffer could be made to copy it to",
+                      name, r->index, boffset);
+                  return -1;
+               }
+               if (left)
+                  pipe->buffer_subdata(pipe, copy, PIPE_MAP_WRITE, 0, (unsigned)left,
+                                       (const char *)b->map + boffset);
+               sb[r->index].buffer = copy;
+               sb[r->index].buffer_offset = 0;
+               sb[r->index].buffer_size = (unsigned)left;
+               if (num_copies < ARRAY_SIZE(copies))
+                  copies[num_copies++] = copy;
+               else
+                  pipe_resource_reference(&copy, NULL);   /* (cannot happen: one per slot) */
             }
-            if (left)
-               pipe->buffer_subdata(pipe, copy, PIPE_MAP_WRITE, 0, (unsigned)left,
-                                    (const char *)b->map + boffset);
-            sb[r->index].buffer = copy;
-            sb[r->index].buffer_offset = 0;
-            sb[r->index].buffer_size = (unsigned)left;
-            if (num_copies < ARRAY_SIZE(copies))
-               copies[num_copies++] = copy;
-            else
-               pipe_resource_reference(&copy, NULL);   /* (cannot happen: one per slot) */
          }
          num_ssbo = MAX2(num_ssbo, r->index + 1);
          if (r->write)
@@ -5138,6 +5282,21 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                                "Gallium has slots for", name, r->index,
                 (unsigned)PIPE_MAX_CONSTANT_BUFFERS);
             return -1;
+         }
+         if (!b) {
+            struct pipe_resource *nb = null_buffer(device);
+            if (!nb) {
+               say(why, why_size, "%s could not allocate null constant buffer for slot %u", name,
+                   r->index);
+               return -1;
+            }
+            struct pipe_constant_buffer cb = {
+               .buffer = nb,
+               .buffer_offset = 0,
+               .buffer_size = RWA_NULL_BUFFER_SIZE,
+            };
+            pipe->set_constant_buffer(pipe, stage, r->index, &cb);
+            break;
          }
          size_t left = b->size - MIN2(b->size, boffset);
          /*
@@ -5188,6 +5347,12 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (!t->view) {
             struct pipe_sampler_view tmpl = { 0 };
             u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
+            if (t->has_swizzle) {
+               tmpl.swizzle_r = t->swizzle[0];
+               tmpl.swizzle_g = t->swizzle[1];
+               tmpl.swizzle_b = t->swizzle[2];
+               tmpl.swizzle_a = t->swizzle[3];
+            }
             t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
             if (!t->view) {
                say(why, why_size, "%s would not make a sampler view of the %s bound at "
@@ -5396,7 +5561,11 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
                       const float *clear_depth, const unsigned *clear_stencil,
                       char *why, size_t why_size)
 {
-   struct rwa_texture *any = color_count ? color[0] : depth;
+   struct rwa_texture *any = NULL;
+   for (unsigned i = 0; i < color_count && !any; i++)
+      any = color[i];
+   if (!any)
+      any = depth;
    if (!any) {
       say(why, why_size, "a pass with nothing to clear");
       return -1;
@@ -5951,11 +6120,13 @@ index_type_name(unsigned type)
  * draw already waits for the GPU on this thread (rwa_render_draw's fence), which is the
  * larger of the two by far.
  */
-static void
+static bool
 index_range(const uint8_t *indices, unsigned count, unsigned index_size, unsigned *min_out,
-            unsigned *max_out)
+            unsigned *max_out, bool skip_restart)
 {
    unsigned min = UINT32_MAX, max = 0;
+   uint32_t restart = (index_size == 2) ? 0xffffu : 0xffffffffu;
+   bool any = false;
    for (unsigned i = 0; i < count; i++) {
       unsigned v;
       if (index_size == 2) {
@@ -5967,13 +6138,17 @@ index_range(const uint8_t *indices, unsigned count, unsigned index_size, unsigne
          memcpy(&u, indices + (size_t)i * 4, sizeof(u));
          v = u;
       }
+      if (skip_restart && v == restart)
+         continue;
+      any = true;
       if (v < min)
          min = v;
       if (v > max)
          max = v;
    }
-   *min_out = min;
-   *max_out = max;
+   *min_out = any ? min : 0;
+   *max_out = any ? max : 0;
+   return any;
 }
 
 /* What a stage expects to be bound, counted the way Metal counts it: by the highest
@@ -7899,13 +8074,6 @@ blend_operation_name(unsigned op)
 static const char *
 blend_factor_refusal(unsigned f)
 {
-   if (f >= 11 && f <= 14)
-      return "one of Metal's BLEND COLOUR factors, whose colour is ENCODER state "
-             "(-setBlendColorRed:green:blue:alpha:) and not pipeline state: this "
-             "contract has nowhere to carry it and the driver's own setter drops it, so "
-             "the blend would be against the zero a Gallium context starts with -- the "
-             "layer would vanish rather than fail. Serving it is one float[4] in "
-             "rwa_draw and one set_blend_color, on the day something asks";
    if (f >= 15 && f <= 18)
       /* Deliberately short: `why` is 512 bytes here and in the driver, and the prefix
        * naming the field takes some of it, so a longer sentence would arrive truncated
@@ -8194,6 +8362,12 @@ blend_state_from_metal(const struct rwa_render_shape *shape, struct pipe_screen 
       char what[160];
       unsigned v;
 
+      if (shape->color_format[i] == 0) {
+         rt->colormask = 0;
+         rt->blend_enable = 0;
+         continue;
+      }
+
       snprintf(what, sizeof(what), "colour attachment %u's writeMask", i);
       if (!color_write_mask_from_metal(b->write_mask, &v, what, why, why_size))
          return false;
@@ -8392,7 +8566,7 @@ raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *w
 {
    struct pipe_context *pipe = render->device->pipe;
    struct pipe_rasterizer_state key = {
-      .half_pixel_center = 1, .bottom_edge_rule = 1,
+      .half_pixel_center = 1, .bottom_edge_rule = 1, .flatshade_first = 1,
       .clip_halfz = render->rast_halfz, .multisample = render->rast_multisample,
       .scissor = draw->scissor != NULL,
       .cull_face = draw->cull_mode == 1 ? PIPE_FACE_FRONT
@@ -8568,7 +8742,11 @@ rwa_render_create(struct rwa_device *device,
     * asks with its own count, and that is where softpipe says no -- which is the whole
     * of why the measurement below this is the Adreno's and not this machine's.
     */
+   bool any_color = false;
    for (unsigned i = 0; i < shape->color_count; i++) {
+      if (shape->color_format[i] == 0)
+         continue;
+      any_color = true;
       const struct rwa_pixel_format *fmt = pixel_format(shape->color_format[i]);
       if (!fmt) {
          say(why, why_size, "colour attachment %u: pixel format %u is %s", i,
@@ -8598,6 +8776,10 @@ rwa_render_create(struct rwa_device *device,
              fmt->name, ms);
          return NULL;
       }
+   }
+   if (shape->color_count > 0 && !any_color && shape->depth_format == 0 && shape->stencil_format == 0) {
+      say(why, why_size, "colour attachment 0: pixel format 0 is %s", pixel_format_refusal(0));
+      return NULL;
    }
 
    struct rwa_render *render = calloc(1, sizeof(*render));
@@ -8894,18 +9076,22 @@ rwa_render_create(struct rwa_device *device,
     * util_framebuffer_get_num_samples) and emits with emit_msaa. So this bit is the
     * honest state for a multisample pass and not the thing that turns multisampling on.
     */
-   render->rast_halfz = zs_format != 0;
+   render->rast_halfz = true;
    render->rast_multisample = samples > 1;
    render->rast = device->pipe->create_rasterizer_state(device->pipe,
       &(struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
-         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
-         .multisample = samples > 1 });
+         .flatshade_first = 1,
+         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = 1,
+         .multisample = samples > 1,
+         .clip_plane_enable = BITFIELD_MASK(MIN2(render->vinfo.clip_distances, 8)) });
    render->rast_scissor = device->pipe->create_rasterizer_state(device->pipe,
       &(struct pipe_rasterizer_state){
          .cull_face = PIPE_FACE_NONE, .half_pixel_center = 1, .bottom_edge_rule = 1,
-         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = zs_format != 0,
-         .multisample = samples > 1, .scissor = 1 });
+         .flatshade_first = 1,
+         .depth_clip_near = 1, .depth_clip_far = 1, .clip_halfz = 1,
+         .multisample = samples > 1, .scissor = 1,
+         .clip_plane_enable = BITFIELD_MASK(MIN2(render->vinfo.clip_distances, 8)) });
    if (!render->blend || !render->dsa || !render->rast) {
       say(why, why_size, "%s would not make the fixed render state", rwa_device_name(device));
       goto fail;
@@ -9178,6 +9364,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    unsigned index_size = 0, index_start = 0;
    unsigned min_index = draw->vertex_start;
    unsigned max_index = draw->vertex_start + draw->vertex_count - 1;
+   bool is_strip = (prim == MESA_PRIM_TRIANGLE_STRIP || prim == MESA_PRIM_LINE_STRIP);
+   bool bounds_valid = true;
    if (!draw->index_buffer) {
       /* Metal's non-indexed forms have no baseVertex and no index type or offset to
        * give. A caller that filled one in asked for something -drawPrimitives: cannot
@@ -9233,16 +9421,16 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
       }
       index_start = (unsigned)(draw->index_buffer_offset / index_size);
-      index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
-                  draw->index_buffer_offset, draw->vertex_count, index_size, &min_index,
-                  &max_index);
+      bounds_valid = index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
+                                 draw->index_buffer_offset, draw->vertex_count, index_size,
+                                 &min_index, &max_index, is_strip);
       /* The generated vertex stage's own quad has four corners and this library owns the
        * buffer they are in, so an index past it is not the application's mistake to make
        * -- it is a fetch outside a resource of ours, and both back ends answer one with
        * a vertex rather than an error. This is the indexed form of the vertex_start
        * check above, with base_vertex where Metal puts it.
        */
-      if (render->generated_vertex) {
+      if (bounds_valid && render->generated_vertex) {
          int64_t low = (int64_t)min_index + draw->base_vertex;
          int64_t high = (int64_t)max_index + draw->base_vertex;
          if (low < 0 || high > 3) {
@@ -9271,7 +9459,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    const struct rwa_vertex_state *vst = &render->vstate;
    int64_t low_vertex = (int64_t)min_index + (index_size ? draw->base_vertex : 0);
    int64_t high_vertex = (int64_t)max_index + (index_size ? draw->base_vertex : 0);
-   for (unsigned k = 0; vst->count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
+   for (unsigned k = 0; bounds_valid && vst->count && k < RWA_MAX_VERTEX_BUFFERS; k++) {
       if (!(vst->stream_mask & (1u << k)))
          continue;
       const struct rwa_vertex_stream *s =
@@ -9321,9 +9509,19 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     */
    unsigned samples = render->shape.sample_count ? render->shape.sample_count : 1;
    unsigned w = 0, h = 0;
+   bool have_dim = false;
    for (unsigned i = 0; i < draw->color_count; i++) {
       struct rwa_texture *t = draw->color ? draw->color[i] : NULL;
       char what[48];
+      if (render->shape.color_format[i] == 0) {
+         if (t) {
+            say(why, why_size,
+                "colour attachment %u is present but the pipeline's attachment %u is "
+                "MTLPixelFormatInvalid", i, i);
+            return -1;
+         }
+         continue;
+      }
       if (!t) {
          say(why, why_size, "colour attachment %u is not a texture", i);
          return -1;
@@ -9357,8 +9555,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * refusing that skipped ~1,500 draws of the material blurs in run glass8. */
       unsigned tw = u_minify(t->shape.width, level);
       unsigned th = u_minify(t->shape.height ? t->shape.height : 1, level);
-      w = i == 0 ? tw : MIN2(w, tw);
-      h = i == 0 ? th : MIN2(h, th);
+      w = have_dim ? MIN2(w, tw) : tw;
+      h = have_dim ? MIN2(h, th) : th;
+      have_dim = true;
    }
 
    /* The depth/stencil attachment, by the same checks and one more: it is the only
@@ -9389,8 +9588,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       unsigned tw = t->shape.width;
       unsigned th = t->shape.height ? t->shape.height : 1;
       /* a depth-only pass is the depth attachment's size; otherwise the smallest, as above */
-      w = draw->color_count == 0 ? tw : MIN2(w, tw);
-      h = draw->color_count == 0 ? th : MIN2(h, th);
+      w = !have_dim ? tw : MIN2(w, tw);
+      h = !have_dim ? th : MIN2(h, th);
+      have_dim = true;
    }
 
 
@@ -9422,6 +9622,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                                         .nr_cbufs = draw->color_count,
                                         .samples = samples };
    for (unsigned i = 0; i < draw->color_count; i++) {
+      if (!draw->color[i])
+         continue;
       fb.cbufs[i].texture = draw->color[i]->res;
       fb.cbufs[i].format = TEXFMT(draw->color[i]);
       fb.cbufs[i].level = draw->color_level ? draw->color_level[i] : 0;
@@ -9469,6 +9671,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
 
    pipe->bind_blend_state(pipe, render->blend);
+   pipe->set_blend_color(pipe, &(struct pipe_blend_color){
+      .color = { draw->blend_color[0], draw->blend_color[1],
+                 draw->blend_color[2], draw->blend_color[3] } });
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write.
     */
@@ -9648,7 +9853,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (draw->clear_colors) {
          mask &= ~PIPE_CLEAR_COLOR;
          for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
-            if (!(draw->clear_mask & (1u << i)))
+            if (!(draw->clear_mask & (1u << i)) || !draw->color[i])
                continue;
             union pipe_color_union one;
             for (unsigned c = 0; c < 4; c++)
@@ -9676,19 +9881,30 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * The one call both forms go through, which is Gallium's shape and not two of
        * ours: `index_size` 0 is a non-indexed draw there as it is here, `start` is in
        * elements of whatever is being walked (vertices, or indices from the index
-       * buffer's base), and `index_bias` is the base vertex. Nothing below is
-       * conditional except what the index buffer itself provides.
+       * buffer's base), and `index_bias` is the base vertex.
        *
-       * primitive_restart stays off, and that is a decision: Metal has no restart index
-       * anywhere in MTLRenderCommandEncoder, so 0xFFFF is an ordinary index and a strip
-       * drawn with one would break into two primitives for nobody's reason.
+       * In Metal, indexed TriangleStrip and LineStrip always treat 0xFFFF (uint16) or
+       * 0xFFFFFFFF (uint32) as the primitive restart index, while non-strip primitives
+       * do not restart.
        *
        * take_index_buffer_ownership stays off as well: the reference belongs to the
        * caller's rwa_buffer, which outlives this draw and may be drawn with again.
        */
+      bool is_indexed_strip = index_size && is_strip;
+      if (is_indexed_strip) {
+         static unsigned strip_said;
+         if (strip_said < 2) {
+            strip_said++;
+            fprintf(stderr,
+                    "rwa_render_draw: indexed strip prim=%u index_size=%u count=%u (primitive_restart=1)\n",
+                    (unsigned)prim, (unsigned)index_size, (unsigned)draw->vertex_count);
+         }
+      }
       struct pipe_draw_info info = {
-         .mode = prim, .index_bounds_valid = true,
+         .mode = prim, .index_bounds_valid = bounds_valid,
          .index_size = (uint16_t)index_size,
+         .primitive_restart = is_indexed_strip,
+         .restart_index = (index_size == 2) ? 0xffffu : 0xffffffffu,
          .min_index = min_index, .max_index = max_index,
          .instance_count = instances,
          .start_instance = draw->base_instance,
@@ -9795,6 +10011,7 @@ cost_compiler(unsigned chip_id, char *why, size_t why_size)
       struct ir3_compiler_options options = {
          .bindless_fb_read_descriptor = ir3_shader_descriptor_set(MESA_SHADER_FRAGMENT),
          .bindless_fb_read_slot = IR3_BINDLESS_IMAGE_OFFSET + IR3_BINDLESS_IMAGE_COUNT - 1 - 8,
+         .bindless_fb_read_sampler = IR3_BINDLESS_DESC_COUNT - 1,
          .lower_base_vertex = true,
          .push_ubo_with_preamble = info->chip >= 7,
       };

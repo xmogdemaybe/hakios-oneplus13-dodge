@@ -108,6 +108,8 @@ PRUNED_PATHS = ('System/Library/CoreServices/RawCamera.bundle/RawSFD/',
                 'Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection/',
                 'Library/Wallpaper/Collections/Clownfish~iphone.wallpaperCollection/')
 PRUNED_METALLIB_DIRS = ('System/Library/CoreImage/PortraitFilters.cifilter/',)
+PORTRAIT_KEEP = ('System/Library/CoreImage/PortraitFilters.cifilter/default.metallib',
+                 'System/Library/CoreImage/PortraitFilters.cifilter/portrait_filters.metallib')
 PRUNED_MEDIA_DIRS = ('System/Library/CoreServices/BluetoothUIService.app/',
                      'System/Library/CoreServices/VoiceOverTouch.app/',
                      'System/Library/PreferenceBundles/AccessibilitySettings.bundle/')
@@ -204,7 +206,7 @@ def pruned(rel):
     if rel.startswith(PRUNED_PATHS):
         return True
     if rel.startswith(PRUNED_METALLIB_DIRS) and rel.endswith('.metallib'):
-        return True
+        return not (METAL and rel in PORTRAIT_KEEP)
     if rel.startswith(PRUNED_MEDIA_DIRS) and rel.lower().endswith(('.mov', '.mp4')):
         return True
     if rel.startswith(PRUNED_FRAMEWORK_RESOURCES) and not rel.endswith('/Info.plist'):
@@ -311,7 +313,7 @@ def selection(minimal):
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
-                    (METAL and flash_resource(sel, rel)):
+                    (METAL and not PRUNE and flash_resource(sel, rel)):
                 chosen.append((rel, full))
     for sub, prefix, skip in (('os', 'System/Cryptexes/OS/', ('System/Library/Caches/com.apple.dyld/', 'System/DriverKit/')),
                               ('app', 'System/Cryptexes/App/', ())):
@@ -690,7 +692,7 @@ def main():
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
-        if not METAL:
+        if not METAL or PRUNE:
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
         # (--metal: an image for the flash, which has no such limit)
         print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '

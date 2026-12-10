@@ -410,24 +410,38 @@ battery_post_notifications(void)
 
 #define HAKIOS_GL "/hakios/lib/libhakios-gl.dylib"
 
-/* Does the window server draw with OpenGL ES? The same question, asked the same way, as opengl_es() in inject.c. */
+static bool
+boot_arg_nonzero(const char *arguments, const char *key)
+{
+	const char *argument;
+	size_t keylen = strlen(key);
+
+	for (argument = arguments; (argument = strstr(argument, key)) != NULL; argument += keylen) {
+		if (argument == arguments || argument[-1] == ' ') {
+			return argument[keylen] != '0' && argument[keylen] != '\0' && argument[keylen] != ' ';
+		}
+	}
+	return false;
+}
+
+/* Does the window server draw with OpenGL ES or Metal? */
 static bool
 gpu_draws(void)
 {
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
-	const char *argument;
+	bool has_gl = access(HAKIOS_GL, R_OK) == 0;
+	bool has_metal = false;
 	io_service_t gpu;
 
-	if (access(HAKIOS_GL, R_OK) != 0) {
-		return false;
-	}
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-		for (argument = arguments; (argument = strstr(argument, "gl=")) != NULL; argument += 3) {
-			if (argument == arguments || argument[-1] == ' ') {
-				return argument[3] != '0';
-			}
+		if (strstr(arguments, "gl=") != NULL) {
+			has_gl = has_gl && boot_arg_nonzero(arguments, "gl=");
 		}
+		has_metal = boot_arg_nonzero(arguments, "metal=");
+	}
+	if (!has_gl && !has_metal) {
+		return false;
 	}
 	gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
 	if (gpu != 0) {
