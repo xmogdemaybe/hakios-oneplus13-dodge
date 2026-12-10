@@ -716,7 +716,8 @@ static struct {
 					      const char *, struct rwa_compute_info *, char *,
 					      size_t);
 	void (*compute_destroy)(struct rwa_compute *);
-	struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, char *, size_t);
+	struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, unsigned, unsigned,
+					    unsigned, unsigned, unsigned, char *, size_t);
 	void (*texture_set_swizzle)(struct rwa_texture *, unsigned, unsigned, unsigned, unsigned);
 	struct rwa_texture *(*texture_create)(struct rwa_device *,
 					      const struct rwa_texture_shape *, char *, size_t);
@@ -1526,7 +1527,7 @@ rw_bisect_within(void)
 	/* ... or of part of a buffer (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]) */
 	id _copiedFromBuffer;
 	NSUInteger _bufferOffset, _bufferRow;
-	uint64_t _copiedAt, _copiedHash, _copiedBufferEpoch;
+	uint64_t _copiedAt, _copiedHash, _copiedBufferEpoch, _copiedSurfaceEpoch;
 	unsigned _copiedStable;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
 	MTLTextureSwizzleChannels _swizzle;
@@ -3447,7 +3448,25 @@ static NSData *rw_function_air(id function);
 	if (compute == NULL) {
 		/* The front end's own sentence, passed through rather than replaced: it says
 		 * which construct it refused, and an application can act on that. */
+		RW_AGAIN("compute pipeline %s refused: %s\n", [[function name] UTF8String], why);
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
+	}
+	{
+		static NSMutableSet *named;
+		NSString *fname = [function name] ?: @"(no name)";
+		BOOL first = NO;
+		@synchronized ([HakiosMetalDevice class]) {
+			if (named == nil) {
+				named = [NSMutableSet new];
+			}
+			if (![named containsObject:fname] && [named count] < 200) {
+				[named addObject:fname];
+				first = YES;
+			}
+		}
+		if (first) {
+			rw_print("compute pipeline %s\n", fname.UTF8String);
+		}
 	}
 	HakiosMetalComputePipeline *made = [[HakiosMetalComputePipeline alloc] initWithHakiosDevice:self
 											    compute:compute
@@ -3697,6 +3716,15 @@ static NSData *rw_function_air(id function);
 				}
 			}
 			if (cached != nil) {
+				size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
+				size_t width = MIN((size_t)cached->_shape.width, IOSurfaceGetWidth((IOSurfaceRef)s));
+				size_t height = MIN((size_t)cached->_shape.height, IOSurfaceGetHeight((IOSurfaceRef)s));
+				size_t bpe = IOSurfaceGetBytesPerElement((IOSurfaceRef)s);
+				size_t bytes = MIN(row, width * (bpe ? bpe : 4));
+
+				if (height > 0 && bytes > 0 && height <= 65536 / bytes) {
+					cached->_copiedSurfaceEpoch = 0;
+				}
 				if (IOSurfaceGetSeed((IOSurfaceRef)s) != cached->_copiedSeed) {
 					[cached copyFromSurface:(IOSurfaceRef)s];
 				}
@@ -4500,6 +4528,7 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	}
 	_copiedAt = mach_absolute_time();
 	_copiedSeed = IOSurfaceGetSeed(surface);
+	_copiedSurfaceEpoch = rw_commit_epoch;
 }
 
 /*
@@ -4579,6 +4608,7 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	}
 	_copiedSeed = IOSurfaceGetSeed(_copiedFrom);
 	_copiedAt = mach_absolute_time();
+	_copiedSurfaceEpoch = rw_commit_epoch;
 }
 
 /*
@@ -4659,17 +4689,30 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		[self copyFromBuffer:_copiedFromBuffer offset:_bufferOffset bytesPerRow:_bufferRow];
 	}
 	if (_copiedFrom != NULL) {
-		static mach_timebase_info_data_t tb;
-
-		if (tb.denom == 0) {
-			mach_timebase_info(&tb);
+		if (_copiedAt != 0 && _copiedSurfaceEpoch == rw_commit_epoch) {
+			return _texture;
 		}
-		/* copied again at once when its writer has said so (the seed: who writes a surface locks it), and otherwise looked
-		 * at every 100 ms, every 250 ms once it has not changed for two seconds (a second left text and masks stale long
-		 * enough to be seen); copied only when it has changed */
-		if (IOSurfaceGetSeed(_copiedFrom) != _copiedSeed ||
-		    (mach_absolute_time() - _copiedAt) * tb.numer / tb.denom > (_copiedStable < 20 ? 100000000ull : 250000000ull)) {
+		size_t row = IOSurfaceGetBytesPerRow(_copiedFrom);
+		size_t width = MIN((size_t)_shape.width, IOSurfaceGetWidth(_copiedFrom));
+		size_t height = MIN((size_t)_shape.height, IOSurfaceGetHeight(_copiedFrom));
+		size_t bpe = IOSurfaceGetBytesPerElement(_copiedFrom);
+		size_t bytes = MIN(row, width * (bpe ? bpe : 4));
+
+		if (height > 0 && bytes > 0 && height <= 65536 / bytes) {
 			[self copyFromSurface:_copiedFrom];
+		} else {
+			static mach_timebase_info_data_t tb;
+
+			if (tb.denom == 0) {
+				mach_timebase_info(&tb);
+			}
+			/* copied again at once when its writer has said so (the seed: who writes a surface locks it), and otherwise looked
+			 * at every 100 ms, every 250 ms once it has not changed for two seconds (a second left text and masks stale long
+			 * enough to be seen); copied only when it has changed */
+			if (IOSurfaceGetSeed(_copiedFrom) != _copiedSeed ||
+			    (mach_absolute_time() - _copiedAt) * tb.numer / tb.denom > (_copiedStable < 20 ? 100000000ull : 250000000ull)) {
+				[self copyFromSurface:_copiedFrom];
+			}
 		}
 	}
 	return _texture;
@@ -4812,59 +4855,70 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
  * nothing. */
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 {
+	unsigned slicesTotal = (_shape.type == 5 || _shape.type == 6)
+				       ? 6u * MAX(_shape.array_length, 1u)
+				       : MAX(_shape.array_length, 1u);
 	return [self newTextureViewWithPixelFormat:format textureType:_shape.type
 					    levels:NSMakeRange(0, MAX(_shape.mip_levels, 1u))
-					    slices:NSMakeRange(0, MAX(_shape.array_length, 1u))];
+					    slices:NSMakeRange(0, slicesTotal)];
 }
 
-/*
- * THE REST OF WHAT <MTLTexture>, <MTLTextureSPI>, <MTLResource> AND <MTLResourceSPI>
- * REQUIRE: 27 methods with no answer anywhere in this chain before this section. The same
- * three kinds as everywhere else -- served, true by construction, or refused out loud.
- *
- * The two view calls are the only ones here that hand nothing back, and they say so: a view
- * is a second texture over the first one's memory, and rwa has no call that makes one. A
- * view that aliased nothing would be found much later, by a picture that did not change.
- */
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
 			     levels:(NSRange)levels
 			     slices:(NSRange)slices
 {
-	/* The whole texture in another format (the window server's _sRGB views of its BGRA8
-	 * layers); a view of some of its levels or slices, or as another type, is not one this
-	 * library makes yet, and is said. */
 	char why[256] = "";
 	struct rwa_texture *view;
 
-	if (type != _shape.type || levels.location != 0 || slices.location != 0) {
-		RW_ONCE("a texture view of part of a texture, or as another type, is not "
-			"implemented; the whole texture is viewed\n");
+	if (levels.length == 0 || slices.length == 0) {
+		return nil;
+	}
+	BOOL isSubView = (type != _shape.type || levels.location != 0 || slices.location != 0);
+	if (isSubView && (_copiedFrom != NULL || _copiedFromBuffer != nil)) {
+		(void)[self mesaTexture];
 	}
 	if (mesa.texture_view == NULL ||
-	    (view = MESA(texture_view, _texture, (unsigned)format, why, sizeof(why))) == NULL) {
+	    (view = MESA(texture_view, _texture, (unsigned)format, (unsigned)type,
+			 (unsigned)levels.location, (unsigned)levels.length,
+			 (unsigned)slices.location, (unsigned)slices.length, why,
+			 sizeof(why))) == NULL) {
 		RW_AGAIN("no texture view: %s\n", why);
 		return nil;
 	}
 	struct rwa_texture_shape shape = _shape;
+	unsigned shift = levels.location < 32 ? (unsigned)levels.location : 31u;
 
 	shape.pixel_format = (unsigned)format;
+	shape.type = (unsigned)type;
+	shape.mip_levels = (unsigned)levels.length;
+	shape.array_length = (type == 6) ? (unsigned)(slices.length / 6)
+			   : (type == 5) ? 1u
+					 : (unsigned)slices.length;
+	shape.width = MAX(1u, _shape.width >> shift);
+	shape.height = (_shape.type == 0 || _shape.type == 1)
+			       ? 1u
+			       : MAX(1u, (_shape.height ? _shape.height : 1u) >> shift);
+	shape.depth = (type == 7) ? MAX(1u, (_shape.depth ? _shape.depth : 1u) >> shift) : 1u;
 	HakiosMetalTexture *t = [[HakiosMetalTexture alloc] initWithHakiosDevice:_owner
 									  texture:view
 									    shape:&shape];
 	if (t != nil) {
 		t->_swizzle = _swizzle;
-		if (_copiedFrom != NULL) {
-			t->_copiedFrom = (IOSurfaceRef)CFRetain(_copiedFrom);
-			t->_copiedHash = _copiedHash;
-			t->_copiedSeed = _copiedSeed;
-			t->_copiedAt = _copiedAt;
-		}
-		if (_copiedFromBuffer != nil) {
-			t->_copiedFromBuffer = [_copiedFromBuffer retain];
-			t->_bufferOffset = _bufferOffset;
-			t->_bufferRow = _bufferRow;
-			t->_copiedHash = _copiedHash;
+		if (!isSubView) {
+			if (_copiedFrom != NULL) {
+				t->_copiedFrom = (IOSurfaceRef)CFRetain(_copiedFrom);
+				t->_copiedHash = _copiedHash;
+				t->_copiedSeed = _copiedSeed;
+				t->_copiedAt = _copiedAt;
+				t->_copiedSurfaceEpoch = _copiedSurfaceEpoch;
+			}
+			if (_copiedFromBuffer != nil) {
+				t->_copiedFromBuffer = [_copiedFromBuffer retain];
+				t->_bufferOffset = _bufferOffset;
+				t->_bufferRow = _bufferRow;
+				t->_copiedHash = _copiedHash;
+			}
 		}
 	}
 	return t;
@@ -4912,11 +4966,11 @@ rw_compose_swizzle(MTLTextureSwizzleChannels parent, MTLTextureSwizzleChannels v
 - (id)newSharedTextureHandle { return nil; }   /* nothing here is shared between processes */
 
 /* Served out of the shape this texture was made with, which is the only place that
- * knowledge exists: a cube is six faces (MTLTextureTypeCube is 3, CubeArray is 4),
+ * knowledge exists: a cube is six faces (MTLTextureTypeCube is 5, CubeArray is 6),
  * everything else is one. */
 - (NSUInteger)numFaces
 {
-	return (_shape.type == 3 || _shape.type == 4) ? 6 : 1;
+	return (_shape.type == 5 || _shape.type == 6) ? 6 : 1;
 }
 - (MTLTextureSwizzleChannels)swizzle
 {
@@ -6203,6 +6257,37 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		if (work->blit != 0) {
 			if ([work->blitTo isKindOfClass:[HakiosMetalTexture class]]) {
 				[(HakiosMetalTexture *)work->blitTo writeBackToSurface];
+			} else if ([work->blitTo isKindOfClass:[HakiosMetalBuffer class]]) {
+				HakiosMetalBuffer *buf = (HakiosMetalBuffer *)work->blitTo;
+				if ([buf hakiosCallerBytes] != NULL) {
+					NSUInteger len = 0;
+					if (work->blit == RW_BLIT_BUFFER || work->blit == RW_BLIT_FILL) {
+						len = work->blitBytes;
+					} else if (work->blit == RW_BLIT_TO_BUFFER) {
+						size_t rows = work->blitSize[1] ? work->blitSize[1] : 1;
+						size_t depth = work->blitSize[2] ? work->blitSize[2] : 1;
+						size_t slice = work->bytesPerImage;
+						if (slice == 0 && work->bytesPerRow != 0) {
+							if (rows <= SIZE_MAX / work->bytesPerRow) {
+								slice = work->bytesPerRow * rows;
+							} else {
+								slice = [buf length];
+							}
+						}
+						if (slice != 0) {
+							if (depth <= SIZE_MAX / slice) {
+								len = slice * depth;
+							} else {
+								len = [buf length];
+							}
+						} else {
+							len = [buf length];
+						}
+					}
+					if (len > 0) {
+						[buf mirrorBackToCallerBytes:work->toOffset length:len];
+					}
+				}
 			}
 			continue;
 		}
@@ -6214,6 +6299,14 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 					    (t->_shape.usage == 0 ||
 					     (t->_shape.usage & (MTLTextureUsageShaderWrite | 0x20u /* MTLTextureUsageShaderAtomic */)))) {
 						[t writeBackToSurface];
+					}
+				}
+			}
+			for (unsigned i = 0; i < work->count && i < RW_MAX_BUFFERS; i++) {
+				if ([work->buffers[i] isKindOfClass:[HakiosMetalBuffer class]]) {
+					HakiosMetalBuffer *buf = (HakiosMetalBuffer *)work->buffers[i];
+					if ([buf hakiosCallerBytes] != NULL) {
+						[buf mirrorBackToCallerBytes:0 length:[buf length]];
 					}
 				}
 			}

@@ -238,6 +238,9 @@ struct rwa_texture {
    struct rwa_texture_shape shape;
    const char *format_name;         /* the MTLPixelFormat, spelled out */
    unsigned layers;                 /* array slices, or the six faces of a cube */
+   enum pipe_texture_target target; /* view target (or resource target) */
+   unsigned first_level, last_level;
+   unsigned first_layer, last_layer;
    /* the samples per texel asked for, on a screen that pretends multisampling with one
     * (msaa_pretended): what the texture answers to as an attachment; 0 when it has them */
    unsigned pretended_samples;
@@ -2621,6 +2624,11 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    texture->shape = *shape;
    texture->format_name = fmt->name;
    texture->layers = array_size;
+   texture->target = target;
+   texture->first_level = 0;
+   texture->last_level = mips - 1;
+   texture->first_layer = 0;
+   texture->last_layer = target == PIPE_TEXTURE_3D ? 0 : (array_size ? array_size - 1 : 0);
    texture->pretended_samples = pretend ? samples : 0;
    texture->shader_read = read;
    texture->shader_write = write;
@@ -2770,8 +2778,79 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
 /* A second texture over the first one's memory, read and drawn in another format of
  * the same size a texel (MTLTexture's -newTextureViewWithPixelFormat:): the window
  * server reads its BGRA8 layers through _sRGB views, and every one of them was nil. */
+static bool
+view_target_for_type(unsigned src_type, unsigned dst_type, unsigned slice_count,
+                     enum pipe_texture_target *out)
+{
+   switch (src_type) {
+   case RWA_TYPE_1D:
+   case RWA_TYPE_1D_ARRAY:
+      if (dst_type == RWA_TYPE_1D) {
+         if (slice_count != 1)
+            return false;
+         *out = PIPE_TEXTURE_1D;
+         return true;
+      }
+      if (dst_type == RWA_TYPE_1D_ARRAY) {
+         *out = PIPE_TEXTURE_1D_ARRAY;
+         return true;
+      }
+      return false;
+   case RWA_TYPE_2D:
+   case RWA_TYPE_2D_ARRAY:
+   case RWA_TYPE_CUBE:
+   case RWA_TYPE_CUBE_ARRAY:
+      if (dst_type == RWA_TYPE_2D) {
+         if (slice_count != 1)
+            return false;
+         *out = PIPE_TEXTURE_2D;
+         return true;
+      }
+      if (dst_type == RWA_TYPE_2D_ARRAY) {
+         *out = PIPE_TEXTURE_2D_ARRAY;
+         return true;
+      }
+      if (dst_type == RWA_TYPE_CUBE) {
+         if (slice_count != 6)
+            return false;
+         *out = PIPE_TEXTURE_CUBE;
+         return true;
+      }
+      if (dst_type == RWA_TYPE_CUBE_ARRAY) {
+         if (slice_count < 6 || (slice_count % 6) != 0)
+            return false;
+         *out = PIPE_TEXTURE_CUBE_ARRAY;
+         return true;
+      }
+      return false;
+   case RWA_TYPE_2D_MULTISAMPLE:
+   case RWA_TYPE_2D_MULTISAMPLE_ARRAY:
+      if (dst_type == RWA_TYPE_2D_MULTISAMPLE) {
+         if (slice_count != 1)
+            return false;
+         *out = PIPE_TEXTURE_2D;
+         return true;
+      }
+      if (dst_type == RWA_TYPE_2D_MULTISAMPLE_ARRAY) {
+         *out = PIPE_TEXTURE_2D_ARRAY;
+         return true;
+      }
+      return false;
+   case RWA_TYPE_3D:
+      if (dst_type == RWA_TYPE_3D && slice_count == 1) {
+         *out = PIPE_TEXTURE_3D;
+         return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
 struct rwa_texture *
-rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t why_size)
+rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, unsigned mtl_type,
+                 unsigned first_level, unsigned level_count, unsigned first_slice,
+                 unsigned slice_count, char *why, size_t why_size)
 {
    const struct rwa_pixel_format *fmt = pixel_format(mtl_format);
 
@@ -2784,6 +2863,36 @@ rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t 
       say(why, why_size, "a view in %s of a texture whose texels are another size", fmt->name);
       return NULL;
    }
+   if (level_count == 0 || slice_count == 0) {
+      say(why, why_size, "a texture view with empty levels (%u) or slices (%u)", level_count,
+          slice_count);
+      return NULL;
+   }
+   unsigned avail_levels = of->last_level - of->first_level + 1;
+   if (first_level > avail_levels || level_count > avail_levels - first_level) {
+      say(why, why_size, "a view of levels %u..%u of a texture with %u levels", first_level,
+          first_level + level_count - 1, avail_levels);
+      return NULL;
+   }
+   enum pipe_texture_target view_target = PIPE_TEXTURE_2D;
+   if (!view_target_for_type(of->shape.type, mtl_type, slice_count, &view_target)) {
+      say(why, why_size, "a view of texture type %u as type %u with %u slices", of->shape.type,
+          mtl_type, slice_count);
+      return NULL;
+   }
+   bool is_3d = of->res->target == PIPE_TEXTURE_3D;
+   if (is_3d) {
+      if (first_slice != 0 || slice_count != 1) {
+         say(why, why_size, "a 3D texture view with slices %u..%u", first_slice,
+             first_slice + slice_count - 1);
+         return NULL;
+      }
+   } else if (first_slice > of->layers || slice_count > of->layers - first_slice) {
+      say(why, why_size, "a view of slices %u..%u of a texture with %u slices", first_slice,
+          first_slice + slice_count - 1, of->layers);
+      return NULL;
+   }
+
    struct rwa_texture *t = calloc(1, sizeof(*t));
    if (!t)
       return NULL;
@@ -2792,8 +2901,25 @@ rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t 
    t->res = NULL;
    pipe_resource_reference(&t->res, of->res);
    t->format = fmt->pipe;
-   t->shape.pixel_format = mtl_format;
    t->format_name = fmt->name;
+   t->target = view_target;
+   t->first_level = of->first_level + first_level;
+   t->last_level = t->first_level + level_count - 1;
+   t->first_layer = is_3d ? 0 : (of->first_layer + first_slice);
+   t->last_layer = is_3d ? 0 : (t->first_layer + slice_count - 1);
+   t->layers = slice_count;
+   t->shape.pixel_format = mtl_format;
+   t->shape.type = mtl_type;
+   t->shape.mip_levels = level_count;
+   t->shape.array_length = mtl_type == RWA_TYPE_CUBE_ARRAY ? (slice_count / 6)
+                         : mtl_type == RWA_TYPE_CUBE       ? 1
+                                                           : slice_count;
+   t->shape.width = u_minify(of->res->width0, t->first_level);
+   t->shape.height = (of->res->target == PIPE_TEXTURE_1D ||
+                      of->res->target == PIPE_TEXTURE_1D_ARRAY)
+                        ? 1
+                        : u_minify(of->res->height0, t->first_level);
+   t->shape.depth = mtl_type == RWA_TYPE_3D ? u_minify(of->res->depth0, t->first_level) : 1;
    return t;
 }
 
@@ -2877,16 +3003,18 @@ texture_box(const struct rwa_texture *texture, unsigned level, unsigned layer,
     */
    unsigned o[3] = { origin ? origin[0] : 0, origin ? origin[1] : 0, origin ? origin[2] : 0 };
 
-   if (level > res->last_level) {
-      say(why, why_size, "level %u of a texture with %u", level, res->last_level + 1);
+   unsigned view_levels = texture->last_level - texture->first_level + 1;
+   if (level >= view_levels) {
+      say(why, why_size, "level %u of a texture with %u", level, view_levels);
       return false;
    }
+   unsigned abs_level = texture->first_level + level;
 
    bool volume = res->target == PIPE_TEXTURE_3D;
    bool rows = res->target != PIPE_TEXTURE_1D && res->target != PIPE_TEXTURE_1D_ARRAY;
-   unsigned w = u_minify(res->width0, level);
-   unsigned h = rows ? u_minify(res->height0, level) : 1;
-   unsigned d = volume ? u_minify(res->depth0, level) : 1;
+   unsigned w = u_minify(res->width0, abs_level);
+   unsigned h = rows ? u_minify(res->height0, abs_level) : 1;
+   unsigned d = volume ? u_minify(res->depth0, abs_level) : 1;
    unsigned s[3] = { size ? size[0] : w, size ? size[1] : h, size ? size[2] : d };
 
    if (layer >= texture->layers) {
@@ -2905,14 +3033,14 @@ texture_box(const struct rwa_texture *texture, unsigned level, unsigned layer,
 
    *box = (struct pipe_box){ .x = o[0], .width = s[0] };
    if (!rows) {
-      box->y = layer;
+      box->y = texture->first_layer + layer;
       box->height = 1;
       box->z = 0;
       box->depth = 1;
    } else {
       box->y = o[1];
       box->height = s[1];
-      box->z = volume ? o[2] : layer;
+      box->z = volume ? o[2] : (texture->first_layer + layer);
       box->depth = volume ? s[2] : 1;
    }
    return true;
@@ -3007,7 +3135,8 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
     * the obvious product.
     */
    size_t layer_stride = row * util_format_get_nblocksy(texture->res->format, box.height);
-   texture->device->pipe->texture_subdata(texture->device->pipe, texture->res, level,
+   texture->device->pipe->texture_subdata(texture->device->pipe, texture->res,
+                                          texture->first_level + level,
                                           PIPE_MAP_WRITE, &box, bytes, row,
                                           layer_stride);
    return 0;
@@ -3060,8 +3189,8 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
       return -1;
 
    struct pipe_transfer *xfer = NULL;
-   const uint8_t *map = pipe->texture_map(pipe, texture->res, level, PIPE_MAP_READ, &box,
-                                          &xfer);
+   const uint8_t *map = pipe->texture_map(pipe, texture->res, texture->first_level + level,
+                                          PIPE_MAP_READ, &box, &xfer);
    if (!map) {
       say(why, why_size, "the GPU driver would not map a %ux%u region of this texture for "
                          "the processor", box.width, box.height);
@@ -3154,8 +3283,8 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
    }
 
    struct pipe_transfer *xfer = NULL;
-   const uint8_t *map = pipe->texture_map(pipe, texture->res, level, PIPE_MAP_READ, &box,
-                                          &xfer);
+   const uint8_t *map = pipe->texture_map(pipe, texture->res, texture->first_level + level,
+                                          PIPE_MAP_READ, &box, &xfer);
    if (!map) {
       say(why, why_size, "the GPU driver would not map a %ux%u region of this %s texture "
                          "for the processor", box.width, box.height, texture->format_name);
@@ -5087,9 +5216,10 @@ image_view_level(const struct air_resource *r, const struct rwa_bindings *bindin
          *level = (unsigned)at_bias;
       }
    }
-   if (*level > t->res->last_level) {
+   unsigned view_levels = t->last_level - t->first_level + 1;
+   if (*level >= view_levels) {
       say(why, why_size, "%s writes image %u at mip level %u, and the %s bound there has %u",
-          name, r->index, *level, t->format_name, t->res->last_level + 1);
+          name, r->index, *level, t->format_name, view_levels);
       return -1;
    }
    return 0;
@@ -5347,6 +5477,13 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (!t->view) {
             struct pipe_sampler_view tmpl = { 0 };
             u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
+            tmpl.target = t->target;
+            tmpl.u.tex.first_level = t->first_level;
+            tmpl.u.tex.last_level = t->last_level;
+            if (t->res->target != PIPE_TEXTURE_3D) {
+               tmpl.u.tex.first_layer = t->first_layer;
+               tmpl.u.tex.last_layer = t->last_layer;
+            }
             if (t->has_swizzle) {
                tmpl.swizzle_r = t->swizzle[0];
                tmpl.swizzle_g = t->swizzle[1];
@@ -5370,6 +5507,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (t && image_view_level(r, bindings, table, table_count, t, name, &level, why,
                                    why_size) != 0)
             return -1;
+         unsigned abs_level = t->first_level + level;
          images[r->index] = (struct pipe_image_view){
             .resource = t->res,
             .format = TEXFMT(t),
@@ -5380,10 +5518,11 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                       (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0),
             .shader_access = (r->read ? PIPE_IMAGE_ACCESS_READ : 0) |
                              (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0),
-            .u.tex.level = level,
-            .u.tex.first_layer = 0,
-            .u.tex.last_layer = (t->shape.type == RWA_TYPE_3D ? u_minify(t->res->depth0, level)
-                                                              : t->layers) - 1,
+            .u.tex.level = abs_level,
+            .u.tex.first_layer = t->first_layer,
+            .u.tex.last_layer = t->res->target == PIPE_TEXTURE_3D
+                                   ? u_minify(t->res->depth0, abs_level) - 1
+                                   : t->last_layer,
          };
          num_images = MAX2(num_images, r->index + 1);
          break;
@@ -5577,26 +5716,47 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       if (!color[i])
          continue;
       unsigned level = color_level ? color_level[i] : 0;
-      w = MIN2(w, u_minify(color[i]->shape.width, level));
-      h = MIN2(h, u_minify(color[i]->shape.height ? color[i]->shape.height : 1, level));
+      unsigned layer = color_layer ? color_layer[i] : 0;
+      unsigned abs_level = color[i]->first_level + level;
+      unsigned abs_layer = color[i]->res->target == PIPE_TEXTURE_3D
+                              ? layer
+                              : (color[i]->first_layer + layer);
+      if (abs_level > color[i]->last_level ||
+          (color[i]->res->target == PIPE_TEXTURE_3D
+              ? abs_layer >= u_minify(color[i]->res->depth0, abs_level)
+              : abs_layer > color[i]->last_layer)) {
+         say(why, why_size, "clear attachment %u is level %u slice %u outside view", i, level,
+             layer);
+         return -1;
+      }
+      w = MIN2(w, u_minify(color[i]->res->width0, abs_level));
+      h = MIN2(h, u_minify(color[i]->res->height0 ? color[i]->res->height0 : 1, abs_level));
    }
    if (depth) {
-      w = MIN2(w, depth->shape.width);
-      h = MIN2(h, depth->shape.height ? depth->shape.height : 1);
+      w = MIN2(w, u_minify(depth->res->width0, depth->first_level));
+      h = MIN2(h, u_minify(depth->res->height0 ? depth->res->height0 : 1, depth->first_level));
    }
    struct pipe_framebuffer_state fb = { .width = w, .height = h,
                                         .nr_cbufs = MIN2(color_count, 8u), .samples = 1 };
    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
       if (!color[i])
          continue;
+      unsigned level = color_level ? color_level[i] : 0;
+      unsigned layer = color_layer ? color_layer[i] : 0;
+      unsigned abs_level = color[i]->first_level + level;
+      unsigned abs_layer = color[i]->res->target == PIPE_TEXTURE_3D
+                              ? layer
+                              : (color[i]->first_layer + layer);
       fb.cbufs[i].texture = color[i]->res;
       fb.cbufs[i].format = TEXFMT(color[i]);
-      fb.cbufs[i].level = color_level ? color_level[i] : 0;
-      fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = color_layer ? color_layer[i] : 0;
+      fb.cbufs[i].level = abs_level;
+      fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = abs_layer;
    }
    if (depth) {
       fb.zsbuf.texture = depth->res;
       fb.zsbuf.format = depth->res->format;
+      fb.zsbuf.level = depth->first_level;
+      fb.zsbuf.first_layer = fb.zsbuf.last_layer = depth->first_layer;
    }
    pipe->set_framebuffer_state(pipe, &fb);
    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
@@ -5636,7 +5796,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
 static unsigned
 layer_or_z(const struct rwa_texture *t, unsigned slice, unsigned z)
 {
-   return t->res->target == PIPE_TEXTURE_3D ? z : slice;
+   return t->res->target == PIPE_TEXTURE_3D ? z : (t->first_layer + slice);
 }
 
 int
@@ -5649,29 +5809,33 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    enum pipe_format sf = src->res->format, df = dst->res->format;
    struct pipe_box box;
 
-   if (src_level > src->res->last_level || dst_level > dst->res->last_level) {
-      say(why, why_size, "a copy from level %u of %u to level %u of %u", src_level,
-          src->res->last_level + 1, dst_level, dst->res->last_level + 1);
+   unsigned src_levels = src->last_level - src->first_level + 1;
+   unsigned dst_levels = dst->last_level - dst->first_level + 1;
+   if (src_level >= src_levels || dst_level >= dst_levels) {
+      say(why, why_size, "a copy from level %u of %u to level %u of %u", src_level, src_levels,
+          dst_level, dst_levels);
       return -1;
    }
+   unsigned s_level = src->first_level + src_level;
+   unsigned d_level = dst->first_level + dst_level;
    u_box_3d(src_origin[0], src_origin[1], layer_or_z(src, src_slice, src_origin[2]),
             size[0], size[1], MAX2(size[2], 1u), &box);
    /* a multisample source into a one-sample destination is a resolve, which only a blit does */
    if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
        MAX2(src->res->nr_samples, 1) == MAX2(dst->res->nr_samples, 1)) {
-      pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
+      pipe->resource_copy_region(pipe, dst->res, d_level, dst_origin[0], dst_origin[1],
                                  layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
-                                 src_level, &box);
+                                 s_level, &box);
       return 0;
    }
    struct pipe_blit_info blit = { 0 };
    blit.src.resource = src->res;
    blit.src.format = sf;
-   blit.src.level = src_level;
+   blit.src.level = s_level;
    blit.src.box = box;
    blit.dst.resource = dst->res;
    blit.dst.format = df;
-   blit.dst.level = dst_level;
+   blit.dst.level = d_level;
    u_box_3d(dst_origin[0], dst_origin[1], layer_or_z(dst, dst_slice, dst_origin[2]),
             size[0], size[1], MAX2(size[2], 1u), &blit.dst.box);
    blit.mask = PIPE_MASK_RGBA;
@@ -5722,6 +5886,12 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
    struct pipe_box box;
    unsigned depth = MAX2(size[2], 1u);
 
+   unsigned view_levels = texture->last_level - texture->first_level + 1;
+   if (level >= view_levels) {
+      say(why, why_size, "a buffer copy at level %u of %u", level, view_levels);
+      return -1;
+   }
+   unsigned abs_level = texture->first_level + level;
    u_box_3d(origin[0], origin[1], layer_or_z(texture, slice, origin[2]), size[0], size[1], depth,
             &box);
    if (!buffer->map || offset + bytes_per_image * (depth - 1) + bytes_per_row * size[1] >
@@ -5730,13 +5900,14 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
       return -1;
    }
    if (to_texture) {
-      pipe->texture_subdata(pipe, texture->res, level, PIPE_MAP_WRITE, &box,
+      pipe->texture_subdata(pipe, texture->res, abs_level, PIPE_MAP_WRITE, &box,
                             (const char *)buffer->map + offset, (unsigned)bytes_per_row,
                             (uintptr_t)bytes_per_image);
       return 0;
    }
    struct pipe_transfer *xfer = NULL;
-   const uint8_t *from = pipe->texture_map(pipe, texture->res, level, PIPE_MAP_READ, &box, &xfer);
+   const uint8_t *from = pipe->texture_map(pipe, texture->res, abs_level, PIPE_MAP_READ, &box,
+                                           &xfer);
    if (!from) {
       say(why, why_size, "the texture could not be read");
       return -1;
@@ -5756,10 +5927,11 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_
 {
    struct pipe_resource *res = texture->res;
 
-   if (res->last_level == 0)
+   if (texture->first_level >= texture->last_level)
       return 0;
-   if (!util_gen_mipmap(texture->device->pipe, res, res->format, 0, res->last_level, 0,
-                        res->target == PIPE_TEXTURE_3D ? 0 : util_max_layer(res, 0),
+   if (!util_gen_mipmap(texture->device->pipe, res, TEXFMT(texture), texture->first_level,
+                        texture->last_level, texture->first_layer,
+                        res->target == PIPE_TEXTURE_3D ? 0 : texture->last_layer,
                         PIPE_TEX_FILTER_LINEAR)) {
       say(why, why_size, "the mipmaps of a %ux%u texture could not be made", res->width0,
           res->height0);
@@ -9543,18 +9715,23 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       /* (the level's size: a pass into level n of a pyramid is that level's pixels) */
       unsigned level = draw->color_level ? draw->color_level[i] : 0;
       unsigned layer = draw->color_layer ? draw->color_layer[i] : 0;
-      if (level > t->res->last_level || layer > t->res->array_size - 1u + (t->res->depth0 - 1u)) {
+      unsigned abs_level = t->first_level + level;
+      unsigned abs_layer = t->res->target == PIPE_TEXTURE_3D ? layer : (t->first_layer + layer);
+      if (abs_level > t->last_level ||
+          (t->res->target == PIPE_TEXTURE_3D
+              ? abs_layer >= u_minify(t->res->depth0, abs_level)
+              : abs_layer > t->last_layer)) {
          say(why, why_size, "colour attachment %u is level %u slice %u of a texture of %u "
-                            "levels and %u slices", i, level, layer, t->res->last_level + 1,
-             t->res->array_size);
+                            "levels and %u slices", i, level, layer,
+             t->last_level - t->first_level + 1, t->layers);
          return -1;
       }
       /* Attachments of different sizes are a pass over the smallest (Metal's render area, and
        * Gallium's framebuffer as GL's intersection): QuartzCore's variable_blur_downsample_frag
        * draws level n of the blur pyramid with a full-size second attachment beside it, and
        * refusing that skipped ~1,500 draws of the material blurs in run glass8. */
-      unsigned tw = u_minify(t->shape.width, level);
-      unsigned th = u_minify(t->shape.height ? t->shape.height : 1, level);
+      unsigned tw = u_minify(t->res->width0, abs_level);
+      unsigned th = u_minify(t->res->height0 ? t->res->height0 : 1, abs_level);
       w = have_dim ? MIN2(w, tw) : tw;
       h = have_dim ? MIN2(h, th) : th;
       have_dim = true;
@@ -9585,8 +9762,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                             "could be drawn into", t->format_name);
          return -1;
       }
-      unsigned tw = t->shape.width;
-      unsigned th = t->shape.height ? t->shape.height : 1;
+      unsigned tw = u_minify(t->res->width0, t->first_level);
+      unsigned th = u_minify(t->res->height0 ? t->res->height0 : 1, t->first_level);
       /* a depth-only pass is the depth attachment's size; otherwise the smallest, as above */
       w = !have_dim ? tw : MIN2(w, tw);
       h = !have_dim ? th : MIN2(h, th);
@@ -9624,14 +9801,20 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    for (unsigned i = 0; i < draw->color_count; i++) {
       if (!draw->color[i])
          continue;
-      fb.cbufs[i].texture = draw->color[i]->res;
-      fb.cbufs[i].format = TEXFMT(draw->color[i]);
-      fb.cbufs[i].level = draw->color_level ? draw->color_level[i] : 0;
-      fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = draw->color_layer ? draw->color_layer[i] : 0;
+      struct rwa_texture *t = draw->color[i];
+      unsigned level = draw->color_level ? draw->color_level[i] : 0;
+      unsigned layer = draw->color_layer ? draw->color_layer[i] : 0;
+      fb.cbufs[i].texture = t->res;
+      fb.cbufs[i].format = TEXFMT(t);
+      fb.cbufs[i].level = t->first_level + level;
+      fb.cbufs[i].first_layer = fb.cbufs[i].last_layer =
+         t->res->target == PIPE_TEXTURE_3D ? layer : (t->first_layer + layer);
    }
    if (draw->depth) {
       fb.zsbuf.texture = draw->depth->res;
       fb.zsbuf.format = draw->depth->res->format;
+      fb.zsbuf.level = draw->depth->first_level;
+      fb.zsbuf.first_layer = fb.zsbuf.last_layer = draw->depth->first_layer;
    }
    pipe->set_framebuffer_state(pipe, &fb);
 

@@ -221,7 +221,9 @@ void rwa_texture_destroy(struct rwa_texture *texture);
  * NULL and a sentence on anything. A screen that imports nothing says so by name, which is
  * what the software screen on a build machine does.
  */
-struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_format, char *why,
+struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_format,
+                                     unsigned type, unsigned first_level, unsigned level_count,
+                                     unsigned first_slice, unsigned slice_count, char *why,
                                      size_t why_size);
 void rwa_texture_set_swizzle(struct rwa_texture *texture, unsigned r, unsigned g,
                              unsigned b, unsigned a);

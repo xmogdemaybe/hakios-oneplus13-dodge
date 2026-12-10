@@ -616,6 +616,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_bitfield_insert(&c->b, a[0], a[1], nir_u2u32(&c->b, a[2]),
                               nir_u2u32(&c->b, a[3]));
    } else if (!strcmp(op, "dfdx") || !strcmp(op, "dfdy") || !strcmp(op, "fwidth")) {
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         c->nir->info.fs.needs_coarse_quad_helper_invocations = true;
+         c->nir->info.fs.needs_full_quad_helper_invocations = true;
+      }
       /* In 32 bits whatever the operand's width: ir3 issues dsx/dsy as TYPE_F32 on whatever
        * register it is given, and a half operand came back as garbage -- fwidth.f16 gave inf and
        * NaN on the Adreno 830 where Apple's GPU gives 0.5 (glasscase h_fwidth, 28 October; and
@@ -1508,6 +1512,10 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    }
 
    if (!strcmp(op, "quad_shuffle")) {
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         c->nir->info.fs.needs_coarse_quad_helper_invocations = true;
+         c->nir->info.fs.needs_full_quad_helper_invocations = true;
+      }
       /* quad_shuffle(data, lane): the value of lane `lane` of this thread's quad -- the quad
        * being four consecutive lanes of the SIMD group, as the quad sysvals take it -- which is
        * a shuffle to (own lane & ~3) | (lane & 3) */
@@ -1525,6 +1533,10 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
     * not a helper, bit n for lane n -- each lane's own bit gathered by the quad's three swaps
     * (RealityKit's resolve kernels) */
    if (!strcmp(op, "quad_active_threads_mask")) {
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         c->nir->info.fs.needs_coarse_quad_helper_invocations = true;
+         c->nir->info.fs.needs_full_quad_helper_invocations = true;
+      }
       nir_def *self = nir_load_subgroup_invocation(&c->b);
       nir_def *bit = nir_bcsel(&c->b, nir_is_helper_invocation(&c->b, 1), nir_imm_int(&c->b, 0),
                                nir_ishl(&c->b, nir_imm_int(&c->b, 1), nir_iand_imm(&c->b, self, 3)));
@@ -1538,6 +1550,10 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    /* quad_all(b) / quad_any(b): the vote over the four lanes of the thread's quad (RealityKit's
     * unwarpVideo), by NIR's three swaps of the quad, as a word so that no 1-bit value is swapped */
    if ((!strcmp(op, "quad_all") || !strcmp(op, "quad_any")) && a0) {
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         c->nir->info.fs.needs_coarse_quad_helper_invocations = true;
+         c->nir->info.fs.needs_full_quad_helper_invocations = true;
+      }
       bool all = !strcmp(op, "quad_all");
       nir_def *w = nir_b2i32(&c->b, a0->bit_size == 1 ? a0 : nir_ine_imm(&c->b, a0, 0));
       nir_def *h = nir_quad_swap_horizontal(&c->b, w), *v = nir_quad_swap_vertical(&c->b, w);
@@ -1549,6 +1565,10 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
    }
 
    if (!strcmp(op, "quad_shuffle_xor")) {
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         c->nir->info.fs.needs_coarse_quad_helper_invocations = true;
+         c->nir->info.fs.needs_full_quad_helper_invocations = true;
+      }
       /* quad_shuffle_xor(data, mask) hands each lane the value of the lane
        * whose number is its own exclusive-ored with the mask. Within a quad
        * that is one of three fixed swaps, which is exactly the three NIR has:
@@ -1597,6 +1617,10 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
          return false;
       d = nir_u2u32(&c->b, d);
       bool quad = op[0] == 'q', up = strstr(op, "_up") != NULL, rot = strstr(op, "rotate") != NULL;
+      if (quad && c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         c->nir->info.fs.needs_coarse_quad_helper_invocations = true;
+         c->nir->info.fs.needs_full_quad_helper_invocations = true;
+      }
       nir_def *inv = nir_load_subgroup_invocation(&c->b);
       nir_def *size = quad ? nir_imm_int(&c->b, 4) : nir_load_subgroup_size(&c->b);
       nir_def *base = quad ? nir_iand_imm(&c->b, inv, ~3u) : nir_imm_int(&c->b, 0);
@@ -1656,6 +1680,10 @@ simd_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n,
       return true;
    }
    if (!strcmp(op, "quad_broadcast")) {
+      if (c->nir->info.stage == MESA_SHADER_FRAGMENT) {
+         c->nir->info.fs.needs_coarse_quad_helper_invocations = true;
+         c->nir->info.fs.needs_full_quad_helper_invocations = true;
+      }
       nir_def *l = air_get_ssa(c, in->operands[2]);
       if (!l)
          return false;
@@ -3256,6 +3284,11 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    }
    for (unsigned i = 0; i < nsrc; i++)
       tex_instr->src[i] = srcs[i];
+
+   if (c->nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir_tex_instr_has_implicit_derivative(tex_instr)) {
+      c->nir->info.fs.needs_coarse_quad_helper_invocations = true;
+   }
 
    const struct air_type *value_type = in->base.type;
    if (value_type->kind == AIR_TYPE_STRUCT && value_type->num_members)

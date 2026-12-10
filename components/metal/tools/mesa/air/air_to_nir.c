@@ -6293,6 +6293,72 @@ air_call_table_function(struct air_ctx *c, const struct air_inst *in, const stru
 }
 
 static bool
+type_has_pointer(const struct air_type *t, unsigned depth)
+{
+   if (!t || depth == 0)
+      return false;
+   switch (t->kind) {
+   case AIR_TYPE_POINTER:
+      return true;
+   case AIR_TYPE_ARRAY:
+   case AIR_TYPE_VECTOR:
+      return type_has_pointer(t->elem, depth - 1);
+   case AIR_TYPE_STRUCT:
+      for (unsigned i = 0; i < t->num_members; i++)
+         if (type_has_pointer(t->members[i], depth - 1))
+            return true;
+      return false;
+   default:
+      return false;
+   }
+}
+
+/* Inline a one-block callee that returns a pointer or a struct/array holding
+ * pointers (such as CoreImage's _ci_sampler_builder returning coreimage::Sampler
+ * for iconservicesagent's ci_asgDownH_affine_nearest / ..._asgDownV_nearest). */
+static bool
+call_in_place(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
+              struct air_val **argv)
+{
+   const char *name = f->base.name ? f->base.name : "a function";
+   if (f->num_blocks != 1)
+      return air_error(c, "intrinsic: a call of %s, which returns a pointer and has %u "
+                          "blocks: a pointer comes back from a call only when the callee "
+                          "is one block", name, f->num_blocks);
+   const struct air_block *blk = &f->blocks[0];
+   const struct air_inst *term = blk->num_insts ? blk->insts[blk->num_insts - 1] : NULL;
+   if (!term || term->op != AIR_OP_RET)
+      return air_error(c, "intrinsic: a call of %s, which returns a pointer from a block "
+                          "that does not end in ret", name);
+
+   const struct air_function *saved_fn = c->fn;
+   struct hash_table *saved_values = c->values;
+   c->fn = f;
+   c->values = _mesa_hash_table_clone(saved_values, c->mem_ctx);
+   for (unsigned i = 0; i < f->num_args; i++)
+      air_set(c, &f->args[i], argv[i]);
+
+   bool ok = true;
+   for (unsigned i = 0; ok && i + 1 < blk->num_insts; i++) {
+      const struct air_inst *bi = blk->insts[i];
+      ok = bi->op != AIR_OP_PHI ? translate_instruction(c, bi) && !c->error[0]
+                                : air_error(c, "intrinsic: a call of %s, a one-block "
+                                               "function with a phi", name);
+   }
+   struct air_val *ret = NULL;
+   if (ok && term->num_operands)
+      ok = (ret = air_get(c, term->operands[0])) != NULL;
+
+   c->fn = saved_fn;
+   c->values = saved_values;
+   if (!ok)
+      return false;
+   if (ret)
+      air_set(c, &in->base, ret);
+   return true;
+}
+
+static bool
 air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
                   const char *name)
 {
@@ -6311,6 +6377,9 @@ air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air
    }
 
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
+   if (!f->is_declaration && f->num_blocks && type_has_pointer(rt, 8) &&
+       (rt->kind != AIR_TYPE_POINTER || f->num_blocks == 1))
+      return call_in_place(c, in, f, argv);
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
    bool ret_struct = has_ret && (rt->kind == AIR_TYPE_STRUCT || ret_array_of_numbers(rt));
 

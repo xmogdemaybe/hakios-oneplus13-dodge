@@ -44,7 +44,22 @@ diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
  #if XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE
  	int notused;
  	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
-@@ -15715,7 +15725,11 @@ OSKext::foreachKextInBacktrace(
+@@ -10400,7 +10410,13 @@ OSKext::handleRequest(
+ 	    predicate->isEqualTo(kKextRequestPredicateAuxKCBundleAvailable) ||
+ 	    predicate->isEqualTo(kKextRequestPredicateDaemonReady)) {
+ 		if (!iokitDaemonAvailable()) {
+-			panic("Received unexpected request in environment where " kIOKitDaemonName " is unavailable");
++			OSKextLog(/* kext */ NULL,
++			    kOSKextLogErrorLevel |
++			    kOSKextLogIPCFlag,
++			    "Ignoring '%s' request in environment where " kIOKitDaemonName " is unavailable.",
++			    predicate->getCStringNoCopy());
++			result = kOSKextReturnUnsupported;
++			goto finish;
+ 		}
+ 		if (hostPriv == HOST_PRIV_NULL) {
+ 			OSKextLog(/* kext */ NULL,
+@@ -15715,7 +15731,11 @@ OSKext::foreachKextInBacktrace(
  		IOLockLock(sKextSummariesLock);
  	}
  

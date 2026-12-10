@@ -224,6 +224,7 @@ struct hakios_worked {
 #define MSM_INFO_SET_IOVA       4
 #define MSM_INFO_GET_FLAGS      5
 #define MSM_BO_GPU_READONLY     0x00000002
+#define MSM_PREP_READ           0x01
 #define MSM_PREP_NOSYNC         0x04
 #define MSM_SUBMIT_CMD_BUF      1
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
@@ -2184,6 +2185,20 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 				ret = kIOReturnBusy;
 				if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
 					waitOver(&r.cpuPrep.timeout, fence);
+				}
+			} else if (!gGPUCoherent && b != NULL && b->memory != NULL &&
+			    ((r.cpuPrep.op & MSM_PREP_READ) != 0 || !(r.cpuPrep.op & MSM_PREP_NOSYNC)) &&
+			    (b->surface != NULL || b->client || (b->flags & GPU_BUFFER_HOST) != 0 || gGPUCached)) {
+				for (uint64_t offset = 0; offset < b->size;) {
+					IOByteCount length = 0;
+					addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+
+					if (phys == 0 || length == 0) {
+						break;
+					}
+					length = MIN(length, b->size - offset);
+					flush_dcache64(phys, (unsigned) length, TRUE);
+					offset += length;
 				}
 			}
 		}

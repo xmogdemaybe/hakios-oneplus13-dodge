@@ -596,9 +596,11 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	if (rwd_surface_describe(connection, id, &surface, why, why_size) != 0) {
 		return NULL;
 	}
-	if (surface.width != want->width || surface.height != want->height) {
-		rwd_say(why, why_size, "surface %u is %ux%u and the descriptor asks for %ux%u",
-		    id, surface.width, surface.height, want->width, want->height);
+	if (want->width == 0 || want->height == 0 ||
+	    surface.width < want->width || surface.height < want->height ||
+	    surface.rowBytes < (uint64_t)want->width * bytes_per_pixel) {
+		rwd_say(why, why_size, "surface %u is %ux%u (%u B/row) and the descriptor asks for %ux%u",
+		    id, surface.width, surface.height, surface.rowBytes, want->width, want->height);
 		return NULL;
 	}
 	/*
