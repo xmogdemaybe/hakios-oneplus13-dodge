@@ -38,6 +38,7 @@ struct hakios_audio_volume {
 #define HAKIOS_AUDIO_BELOW_MOST (120 * 8)       /* further under than any amplifier goes (EINVAL past it) */
 _Static_assert(sizeof(struct hakios_audio_volume) == 8, "the volume is 8 bytes (the ioctl's number carries the size)");
 #define HAKIOS_AUDIO_SET_VOLUME _IOW('r', 1, struct hakios_audio_volume)
+#define HAKIOS_AUDIO_BOOT_ARM   _IO('r', 2)     /* userland confirmed 0% initial volume: allow DSP unmute */
 
 #ifdef KERNEL
 #include <stdbool.h>

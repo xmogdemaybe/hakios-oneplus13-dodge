@@ -90,6 +90,7 @@
 #include "smmu.h"
 #include "cache.h"
 #include "board.h"
+#include "battery_dsp.h"
 #include "log.h"
 #include "time.h"
 
@@ -100,6 +101,7 @@ static LCK_GRP_DECLARE(sound_lock_group, "hakios-sound");
 static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up or taken down */
 
 static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
+static uint32_t pad_shift = 1;          /* boot-arg sound_pad=N: arithmetic right-shift attenuation on AudioReach (default 1 = -6 dB, max 3) */
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
 
@@ -189,31 +191,71 @@ static struct {
 	{ .what = "data out", .cfg = CFG_8MA, .io = 0 },
 };
 static uint32_t found_cfg[TDM_PINS], found_io[TDM_PINS];
+static uint32_t found_sd_cfg[2], found_sd_io[2];
 static bool pins_taken;
+static bool reach_playback;
 
 static void
 pins_on(void)
 {
+	const struct hakios_board *b = hakios_board();
+	bool reach = hakios_board_has(HAKIOS_HAS_SPEAKER_AW88230) && hakios_board_has(HAKIOS_HAS_BATTERY_ADSP);
+
 	for (unsigned i = 0; i < TDM_PINS; i++) {
-		tdm_pins[i].pin = hakios_board()->speaker.sound_pin[i];
+		tdm_pins[i].pin = b->speaker.sound_pin[i];
 		snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", tdm_pins[i].pin, tdm_pins[i].what);
 	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
 		found_cfg[i] = get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
 		found_io[i] = get(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin));
 	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (b->speaker.sd_enable[i] >= 0) {
+			unsigned pin = (unsigned)b->speaker.sd_enable[i];
+			char name[32];
+
+			snprintf(name, sizeof(name), "gpio%u (amp %u enable)", pin, i);
+			found_sd_cfg[i] = get(&tlmm, name, GPIO_CFG(pin));
+			found_sd_io[i] = get(&tlmm, name, GPIO_IO(pin));
+		}
+	}
 	pins_taken = true;
 	for (unsigned i = 0; i < TDM_PINS; i++) {
-		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), tdm_pins[i].io);
-		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | (uint32_t)hakios_board()->speaker.sound_function << 2);
+		uint32_t cfg = reach ? CFG_8MA : tdm_pins[i].cfg;
+		uint32_t io = reach ? 0 : tdm_pins[i].io;
+
+		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), io);
+		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), cfg | (uint32_t)b->speaker.sound_function << 2);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (b->speaker.sd_enable[i] >= 0) {
+			unsigned pin = (unsigned)b->speaker.sd_enable[i];
+			char name[32];
+
+			snprintf(name, sizeof(name), "gpio%u (amp %u enable)", pin, i);
+			put(&tlmm, name, GPIO_IO(pin), 2);
+			put(&tlmm, name, GPIO_CFG(pin), (7u << 6) | CFG_OUTPUT);
+		}
 	}
 }
 
 static void
 pins_off(void)
 {
+	const struct hakios_board *b = hakios_board();
+
 	if (!pins_taken) {
 		return;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (b->speaker.sd_enable[i] >= 0) {
+			unsigned pin = (unsigned)b->speaker.sd_enable[i];
+			char name[32];
+
+			snprintf(name, sizeof(name), "gpio%u (amp %u enable)", pin, i);
+			put(&tlmm, name, GPIO_CFG(pin), found_sd_cfg[i]);
+			put(&tlmm, name, GPIO_IO(pin), found_sd_io[i] & 2);
+		}
 	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
 		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), found_cfg[i]);
@@ -480,6 +522,8 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 
 #define AUDIO_STREAM            (hakios_board()->smmu.audio_stream[0])     /* the SoC file's smmu { } */
 #define AUDIO_STREAM_MASK       (hakios_board()->smmu.audio_stream[1])
+#define AUDIO_STREAM_2          (hakios_board()->smmu.audio_stream_2[0])
+#define AUDIO_STREAM_2_MASK     (hakios_board()->smmu.audio_stream_2[1])
 #define AUDIO_ADDRESSES         0x10000000ull   /* dt: qcom,iommu-dma-addr-pool of qcom,msm-audio-ion */
 #define AUDIO_STREAM_BITS       ((uint64_t)(AUDIO_STREAM & 0xf) << 32)    /* the stream's low bits, where the DSP takes them from */
 
@@ -492,11 +536,13 @@ static struct block apps_smmu_context = { "apps smmu, the audio context", 0, 0x1
 
 static struct {
 	bool found, on, passed;         /* passed: the boot chain lets the stream through untranslated */
-	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
+	uint32_t page, pages, match, match2, context, old_smr, old_s2cr, old_sctlr;
 	vm_offset_t tables;             /* three of 4K: the root, one of the second level, one of the third */
 } space;
 static vm_offset_t buffer;              /* BUFFER_BYTES of ours, the periods (and MIC_BYTES behind them: the microphones') */
 static uint64_t buffer_address;         /* as the DSP is to know it */
+static uint64_t buffer_phys;            /* lowdma physical address on AudioReach */
+static int16_t shadow[PERIODS * PERIOD_FRAMES * 2] __attribute__((aligned(4096)));
 
 static bool
 space_find(void)
@@ -517,6 +563,7 @@ space_find(void)
 		return false;
 	}
 	space.match = ~0u;
+	space.match2 = ~0u;
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(apps_smmu.base + SMMU_SMR(n)), s2cr = rd(apps_smmu.base + SMMU_S2CR(n));
 		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
@@ -537,6 +584,8 @@ space_find(void)
 			space.match = n;
 			space.old_smr = smr;
 			space.old_s2cr = s2cr;
+		} else if (space.match2 == ~0u) {
+			space.match2 = n;
 		}
 	}
 	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
@@ -605,16 +654,27 @@ space_on(void)
 	root = (uint64_t *)space.tables;
 	second = (uint64_t *)(space.tables + 4096);
 	third = (uint64_t *)(space.tables + 8192);
-	root[AUDIO_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
-	second[AUDIO_ADDRESSES >> 21 & 0x1ff] = kvtophys((vm_offset_t)third) | 3;
-	for (unsigned page = 0; page < SHARED_BYTES / 4096; page++) {
-		third[(AUDIO_ADDRESSES >> 12 & 0x1ff) + page] = kvtophys(buffer + 4096 * page) | AUDIO_PTE;
+	bzero(root, 3 * 4096);
+	if (buffer_phys != 0) {
+		/* Identity-map lowdma buffer both plain and with stream bits (bit 32 = +4 in 1 GiB L1). */
+		root[buffer_phys >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
+		root[(buffer_phys | AUDIO_STREAM_BITS) >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
+		second[buffer_phys >> 21 & 0x1ff] = kvtophys((vm_offset_t)third) | 3;
+		for (unsigned page = 0; page < SHARED_BYTES / 4096; page++) {
+			third[(buffer_phys >> 12 & 0x1ff) + page] = (buffer_phys + 4096ull * page) | AUDIO_PTE;
+		}
+	} else {
+		root[AUDIO_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
+		second[AUDIO_ADDRESSES >> 21 & 0x1ff] = kvtophys((vm_offset_t)third) | 3;
+		for (unsigned page = 0; page < SHARED_BYTES / 4096; page++) {
+			third[(AUDIO_ADDRESSES >> 12 & 0x1ff) + page] = kvtophys(buffer + 4096 * page) | AUDIO_PTE;
+		}
 	}
 	hakios_cache_flush(space.tables, space.tables + 3 * 4096);
 	table_root = kvtophys(space.tables) | (uint64_t)space.context << 48;
 	say("sound: THE SMMU IS ABOUT TO BE WRITTEN: context %u gets page tables of ours (root %#llx) for the %u KB of the periods and the microphones' "
 	    "at %#llx, and match register %u sends stream %#x through it\n", space.context, table_root & PTE_ADDRESS,
-	    SHARED_BYTES / 1024, AUDIO_ADDRESSES, space.match, AUDIO_STREAM);
+	    SHARED_BYTES / 1024, buffer_phys != 0 ? buffer_phys : AUDIO_ADDRESSES, space.match, AUDIO_STREAM);
 	if (pause_ms) {
 		sleep_ms(pause_ms);
 	}
@@ -643,6 +703,14 @@ space_on(void)
 	space.on = true;
 	put(&apps_smmu, "s2cr", s2cr, space.context);
 	put(&apps_smmu, "smr", smr, sees);
+	if (AUDIO_STREAM_2 != 0 && space.match2 != ~0u) {
+		uint32_t sees2 = 1u << 31 | (uint32_t)AUDIO_STREAM_2_MASK << 16 | AUDIO_STREAM_2;
+
+		put(&apps_smmu, "s2cr, second", SMMU_S2CR(space.match2), space.context);
+		put(&apps_smmu, "smr, second", SMMU_SMR(space.match2), sees2);
+		say("sound: match register %u routes second audio stream %#x (mask %#x) through context %u\n",
+		    space.match2, AUDIO_STREAM_2, AUDIO_STREAM_2_MASK, space.context);
+	}
 	if (get(&apps_smmu, "smr", smr) != sees || (get(&apps_smmu, "s2cr", s2cr) & 0x300ff) != space.context ||
 	    !(get(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR) & 1) ||
 	    get(&apps_smmu_context, "ttbr0, low", SMMU_CB_TTBR0) != (uint32_t)table_root) {
@@ -659,6 +727,14 @@ static void
 space_off(void)
 {
 	if (!space.on) {
+		return;
+	}
+	if (buffer_phys != 0) {
+		/* On SM8750 restoring SMMU globals triggers a TrustZone external abort; disable only the context bank. */
+		say("sound: disabling audio SMMU context %u (leaving globals untouched on SM8750)\n", space.context);
+		put(&apps_smmu_context, "sctlr", SMMU_CB_SCTLR, 0);
+		space.on = false;
+		space.found = false;
 		return;
 	}
 	space_faults();
@@ -686,12 +762,42 @@ static uint32_t space_users;
 static bool
 shared_get(unsigned user)
 {
+	bool reach = hakios_board_has(HAKIOS_HAS_SPEAKER_AW88230) && hakios_board_has(HAKIOS_HAS_BATTERY_ADSP);
+
 	if (space_users == 0) {
-		if (buffer == 0 && kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
-		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-			buffer = 0;
-			say("sound: no memory for the DSP's buffers\n");
-			return false;
+		if (buffer == 0) {
+			if (reach) {
+				/*
+				 * Use lowdma DDR window (2 MiB aligned near top of window so 96 KiB never crosses
+				 * an L2 page-table boundary, clear of Wi-Fi DMA at 0x890000000 and SMEM at 0x81e9f000).
+				 */
+				uint64_t low = 0;
+				uint32_t low_mb = 0;
+
+				PE_parse_boot_argn("lowdma", &low, sizeof(low));
+				PE_parse_boot_argn("lowdma_mb", &low_mb, sizeof(low_mb));
+				if (low == 0 || low_mb < 4) {
+					say("sound: no lowdma DDR window (lowdma=%#llx lowdma_mb=%u)\n", low, low_mb);
+					return false;
+				}
+				buffer_phys = (low + ((uint64_t)(low_mb - 2) << 20)) & ~0x1fffffull;
+				if (buffer_phys < low || buffer_phys + SHARED_BYTES > low + ((uint64_t)low_mb << 20)) {
+					say("sound: lowdma window too small for 2 MiB aligned audio buffer\n");
+					return false;
+				}
+				buffer = ml_io_map(buffer_phys, SHARED_BYTES);
+				if (buffer == 0) {
+					say("sound: cannot map lowdma audio buffer at %#llx\n", buffer_phys);
+					return false;
+				}
+				say("sound: AudioReach buffer at lowdma DDR %#llx..%#llx (%u KB)\n",
+				    buffer_phys, buffer_phys + SHARED_BYTES, SHARED_BYTES / 1024);
+			} else if (kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+			    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+				buffer = 0;
+				say("sound: no memory for the DSP's buffers\n");
+				return false;
+			}
 		}
 		if (!space.found && !space.passed && !space_find()) {
 			return false;
@@ -700,12 +806,16 @@ shared_get(unsigned user)
 			space.found = false;    /* (the next try looks for free ones again, as after space_off()) */
 			return false;
 		}
-		buffer_address = space.passed ? (kvtophys(buffer) | AUDIO_STREAM_BITS) : (AUDIO_ADDRESSES | AUDIO_STREAM_BITS);
-		if (space.passed) {
-			for (unsigned page = 1; page < SHARED_BYTES / 4096; page++) {
-				if (kvtophys(buffer + 4096 * page) != kvtophys(buffer) + 4096 * page) {
-					say("sound: the DSP's buffers are not one piece of memory, and the stream is not translated\n");
-					return false;
+		if (reach) {
+			buffer_address = buffer_phys | AUDIO_STREAM_BITS;
+		} else {
+			buffer_address = space.passed ? (kvtophys(buffer) | AUDIO_STREAM_BITS) : (AUDIO_ADDRESSES | AUDIO_STREAM_BITS);
+			if (space.passed) {
+				for (unsigned page = 1; page < SHARED_BYTES / 4096; page++) {
+					if (kvtophys(buffer + 4096 * page) != kvtophys(buffer) + 4096 * page) {
+						say("sound: the DSP's buffers are not one piece of memory, and the stream is not translated\n");
+						return false;
+					}
 				}
 			}
 		}
@@ -786,10 +896,20 @@ static uint32_t map_handle, copp;
 static volatile uint32_t returned;      /* the periods the DSP has said it is done with (a bit each) */
 static volatile uint32_t written_done, underflows, write_errors;
 
+#include "sound_reach.inc"
+
 /* The DSP's events: the "done" of every write, and underflows. On the link's thread. */
 static bool
 events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token, const uint32_t *payload, uint32_t length)
 {
+	if (opcode == REACH_DATA_WRITE_DONE_V2 && (token & WRITE_TOKEN)) {
+		if (length >= 20 && payload[4] != 0) {
+			OSIncrementAtomic((volatile SInt32 *)&write_errors);
+		}
+		OSIncrementAtomic((volatile SInt32 *)&written_done);
+		OSBitOrAtomic(1u << (token & 31), &returned);
+		return true;
+	}
 	if (service != APR_SVC_ASM) {
 		return false;
 	}
@@ -917,7 +1037,7 @@ static uint32_t tone_at;
 static void
 period_fill(unsigned period, bool silent)
 {
-	int16_t *samples = (int16_t *)(buffer + 4096 * period);
+	int16_t *samples = reach_playback ? (shadow + PERIOD_FRAMES * 2 * period) : (int16_t *)(buffer + 4096 * period);
 
 	for (unsigned frame = 0; frame < PERIOD_FRAMES; frame++) {
 		int16_t sample = silent ? 0 : tone[tone_at++ % 48];
@@ -925,13 +1045,25 @@ period_fill(unsigned period, bool silent)
 		samples[2 * frame] = sample;
 		samples[2 * frame + 1] = sample;
 	}
-	/* the DSP reads memory, not our caches */
-	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+	if (reach_playback) {
+		volatile uint16_t *out = (volatile uint16_t *)(buffer + 4096 * period);
+
+		for (uint32_t i = 0; i < PERIOD_BYTES / 2; i++) {
+			out[i] = (uint16_t)samples[i];
+		}
+		__asm__ volatile ("dsb sy");
+	} else {
+		/* the DSP reads memory, not our caches */
+		hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+	}
 }
 
 static bool
 period_write(unsigned period)
 {
+	if (reach_playback) {
+		return reach_period_write(period);
+	}
 	uint32_t write[8] = { (uint32_t)(buffer_address + 4096 * period), (uint32_t)((buffer_address + 4096 * period) >> 32),
 		              map_handle, PERIOD_BYTES, period, 0, 0, 0 };
 
@@ -1112,7 +1244,7 @@ guard_say(const char *when, bool quiet)
 static void
 period_fill_darwin(unsigned period)
 {
-	int16_t *samples = (int16_t *)(buffer + 4096 * period);
+	int16_t *samples = reach_playback ? (shadow + PERIOD_FRAMES * 2 * period) : (int16_t *)(buffer + 4096 * period);
 	uint32_t tail = ring_tail, available = ring_head - tail, n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
 	uint32_t kept = cut_off ? 0 : n;
 
@@ -1142,7 +1274,16 @@ period_fill_darwin(unsigned period)
 		hakios_audio_record_fed(samples, kept);
 	}
 	guard_periods++;
-	hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+	if (reach_playback) {
+		volatile uint16_t *out = (volatile uint16_t *)(buffer + 4096 * period);
+
+		for (uint32_t i = 0; i < PERIOD_BYTES / 2; i++) {
+			out[i] = (uint16_t)(samples[i] >> pad_shift);
+		}
+		__asm__ volatile ("dsb sy");
+	} else {
+		hakios_cache_clean((uintptr_t)samples, (uintptr_t)samples + PERIOD_BYTES);
+	}
 }
 
 static void
@@ -1256,6 +1397,7 @@ static void
 watch(void)
 {
 	bool on = false, given_up = false, muted = false;
+	bool armed = !reach_playback;
 	uint64_t last_look = 0, last_monitor = 0;
 	uint32_t starts = 0, changes = 0, generation = 0, extra = 0, monitor = 0, monitor_looks = 0;
 
@@ -1276,6 +1418,11 @@ watch(void)
 			sounded = now;
 		}
 
+		if (!armed && hakios_audio_boot_armed()) {
+			armed = true;
+			say("sound: userland confirmed 0%% initial volume: arming AudioReach DSP GAIN\n");
+			(void)reach_set_volume(below + extra, muted);
+		}
 		if (hakios_audio_volume(&extra_now, &muted_now, &generation_now) && generation_now != generation) {
 			generation = generation_now;
 			extra = extra_now;
@@ -1284,6 +1431,9 @@ watch(void)
 			say("sound: Darwin sets the volume: %s%u.%03u dB under the loudest, which is %u.%03u dB under Android's level%s\n",
 			    muted ? "muted (0), " : "", extra / 8, extra % 8 * 125, below / 8, below % 8 * 125,
 			    on ? (muted ? ": the amplifiers are stopped" : ": the amplifiers follow") : "");
+			if (reach_playback && armed) {
+				(void)reach_set_volume(below + extra, muted);
+			}
 			if (muted) {
 				guard_off(true);
 				if (on) {
@@ -1302,7 +1452,7 @@ watch(void)
 				guard_level(below + extra);
 			}
 		}
-		if (!on && !given_up && !muted && sounded != 0 && now - sounded < 100000) {
+		if (!on && !given_up && armed && !muted && sounded != 0 && now - sounded < 100000) {
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
 			darwin_peak = 0;
@@ -1397,13 +1547,23 @@ take_down(void)
 	if (running && !taken_down) {
 		taken_down = true;
 		hakios_speaker_stop();
-		stream_off();
-		afe_off();
-		pins_off();
-		lck_mtx_lock(&hakios_smmu_lock);
-		shared_put(0);
-		lck_mtx_unlock(&hakios_smmu_lock);
-		hakios_adsp_apr_events(NULL);
+		if (reach_playback) {
+			reach_off();
+			reach_playback = false;
+			pins_off();
+			lck_mtx_lock(&hakios_smmu_lock);
+			shared_put(0);
+			lck_mtx_unlock(&hakios_smmu_lock);
+			batt_dsp_gpr_events(NULL);
+		} else {
+			stream_off();
+			afe_off();
+			pins_off();
+			lck_mtx_lock(&hakios_smmu_lock);
+			shared_put(0);
+			lck_mtx_unlock(&hakios_smmu_lock);
+			hakios_adsp_apr_events(NULL);
+		}
 		say("sound: everything of the sound's is stopped and put back\n");
 	}
 	lck_mtx_unlock(&sound_lock);
@@ -1428,8 +1588,15 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		    "the port and a stream with a test tone, the amplifiers off" :
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
+	bool use_reach = is_reach_board();
+
+	if (use_reach && !batt_dsp_alive()) {
+		say("sound: audio DSP is not alive; skipping setup\n");
+		goto out;
+	}
 	if (level >= 3) {
-		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
+		acf = use_reach ? batt_dsp_fw_file("aw882xx_acf.bin", &acf_size) :
+		    hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
 		if (acf == NULL) {
 			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
 			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
@@ -1444,26 +1611,45 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 			goto out;
 		}
 		ok = false;
-		hakios_adsp_apr_events(events);
-	}
-	announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
-	pins_on();
-	if (!afe_on()) {
-		goto out;
-	}
-	sleep_ms(20);
-	say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
-	    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
-	if (level == 1) {
-		/* (the run's end waits for this under sound_lock: it is not held past it) */
-		for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {
-			sleep_ms(10);
+		if (use_reach) {
+			batt_dsp_gpr_events(events);
+		} else {
+			hakios_adsp_apr_events(events);
 		}
-		ok = true;
-		goto out;
 	}
-	if (!stream_on()) {
-		goto out;
+	if (use_reach) {
+		reach_playback = true;
+		if (level == 1) {
+			pins_on();
+			for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {
+				sleep_ms(10);
+			}
+			ok = true;
+			goto out;
+		}
+		if (!reach_on()) {
+			goto out;
+		}
+	} else {
+		announce("the TDM pins (the board's speaker { } sound-pins) to the interface, as Android's active state has them");
+		pins_on();
+		if (!afe_on()) {
+			goto out;
+		}
+		sleep_ms(20);
+		say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
+		    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
+		if (level == 1) {
+			/* (the run's end waits for this under sound_lock: it is not held past it) */
+			for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {
+				sleep_ms(10);
+			}
+			ok = true;
+			goto out;
+		}
+		if (!stream_on()) {
+			goto out;
+		}
 	}
 	if (level == 4) {
 		thread_t feeder;
@@ -1472,7 +1658,11 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		if (!hakios_speaker_prepare(acf, acf_size)) {
 			goto out;
 		}
-		hakios_adsp_fw_free(acf, acf_size);
+		if (use_reach) {
+			batt_dsp_fw_free(acf, acf_size);
+		} else {
+			hakios_adsp_fw_free(acf, acf_size);
+		}
 		acf = NULL;
 		if (stopping) {
 			/* (the run ended while this was being set up: take_down() waits for the lock, and puts it all back) */
@@ -1521,7 +1711,11 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	space_faults();
 out:
 	if (acf != NULL) {
-		hakios_adsp_fw_free(acf, acf_size);
+		if (use_reach) {
+			batt_dsp_fw_free(acf, acf_size);
+		} else {
+			hakios_adsp_fw_free(acf, acf_size);
+		}
 	}
 	lck_mtx_unlock(&sound_lock);
 	take_down();
@@ -1532,14 +1726,18 @@ out:
 void
 hakios_sound_dsp_up(void)
 {
+	static bool begun;
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (begun) {
+		return;
+	}
+	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88230)) {
 		/* what the DSP is told here is for those amplifiers and their wiring */
-		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-aw88230\"\n");
 		level = 0;
 		return;
 	}
@@ -1548,6 +1746,7 @@ hakios_sound_dsp_up(void)
 		level = 0;
 		return;
 	}
+	begun = true;
 	tlmm.phys = hakios_board()->pins.tlmm;
 	apps_smmu.phys = hakios_board()->smmu.apps;
 	if (level > 4) {
@@ -1555,6 +1754,10 @@ hakios_sound_dsp_up(void)
 	}
 	PE_parse_boot_argn("sound_secs", &seconds, sizeof(seconds));
 	PE_parse_boot_argn("sound_below", &below, sizeof(below));
+	PE_parse_boot_argn("sound_pad", &pad_shift, sizeof(pad_shift));
+	if (pad_shift > 3) {
+		pad_shift = 3;
+	}
 	if (below > HAKIOS_AUDIO_BELOW_MOST) {
 		/*
 		 * Further under than the amplifiers go is as far as they go. Not left as it was: sound=4 adds Darwin's own

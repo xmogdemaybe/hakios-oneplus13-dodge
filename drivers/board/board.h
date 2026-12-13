@@ -74,6 +74,7 @@ enum {
 	HAKIOS_HAS_HAPTIC_PMIH010X = 1u << 26,  /* Qualcomm PMIH010x hv-haptics LRA over SPMI v7 (board/haptic_pmih.inc) */
 	HAKIOS_HAS_SLIDER_AK09970  = 1u << 27,  /* AK09970 alert slider on GPIO80/81 (board/slider_ak09970.inc) */
 	HAKIOS_HAS_GPU_A830        = 1u << 28,  /* SM8750 Adreno 830 GPU (board/adreno8/) */
+	HAKIOS_HAS_SPEAKER_AW88230 = 1u << 29,  /* two Awinic AW88230 amplifiers on I2C + AudioReach (board/speaker.c, board/sound.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -177,7 +178,7 @@ struct hakios_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2];
+		uint16_t audio_stream[2], audio_stream_2[2], wifi_stream[2], camera_stream[2];
 	} smmu;
 
 	/* the camera subsystem's blocks (soc: camera { }) */
@@ -322,7 +323,9 @@ struct hakios_board {
 	struct {
 		uint8_t sda, scl;               /* the bus's two lines, pins of the SoC */
 		uint8_t address[2];             /* each one's I2C address; the first plays the sound's slot 0 */
-		uint8_t interrupt[2];           /* each one's interrupt pin (only looked at) */
+		int16_t interrupt[2];           /* each one's interrupt pin (only looked at), -1: none */
+		int16_t reset[2];               /* each one's reset pin (active low), -1: none */
+		int16_t sd_enable[2];           /* each one's SD_n enable pin (active high), -1: none */
 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
