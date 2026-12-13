@@ -287,6 +287,9 @@ static struct {
 static bool
 gpuWait(uint32_t fence, uint64_t milliseconds)
 {
+	if (fence == 0) {
+		return true;
+	}
 	uint64_t began = mach_absolute_time(), stallBegan = began, patience;
 	uint32_t lastRetired = hakios_gpu_retired();
 
@@ -306,7 +309,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 			}
 			return true;
 		}
-		if (mach_absolute_time() - stallBegan >= patience || gGPUReported) {
+		if (mach_absolute_time() - stallBegan >= patience || gGPUReported || !hakios_gpu_ready()) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
 		IOLockUnlock(gGPULock);
@@ -329,8 +332,10 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		if (hakios_gpu_done(fence)) {
 			return true;
 		}
-		gpuSayWhose();
-		gGPUReported = !hakios_gpu_recover();
+		if (!hakios_gpu_ready()) {
+			gpuSayWhose();
+			gGPUReported = !hakios_gpu_recover();
+		}
 	}
 	return false;
 }
@@ -1899,9 +1904,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 */
 	if (request->fence == 0 && !gGPUReported) {
 		hakios_gpu_report("the ring is full");
-		gpuSayWhose();
-		gGPUReported = !hakios_gpu_recover();
-		if (!gGPUReported) {
+		if (!hakios_gpu_ready()) {
+			gpuSayWhose();
+			gGPUReported = !hakios_gpu_recover();
+		}
+		if (!gGPUReported && hakios_gpu_ready()) {
 			request->fence = hakios_gpu_submit(addresses, words, count);
 		}
 	}
@@ -2180,7 +2187,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			if (b != NULL && b->surface != NULL && (int32_t)(b->surface->drawn - fence) > 0) {
 				fence = b->surface->drawn;
 			}
-			done = gpuWait(fence, patience);
+			done = fence == 0 || gpuWait(fence, patience);
 			if (!done) {
 				ret = kIOReturnBusy;
 				if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
@@ -2209,6 +2216,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		ret = submit(&r.submit);
 		break;
 	case kMsmWaitFence:
+		if (r.waitFence.fence == 0) {
+			break;
+		}
 		waitBegan = mach_absolute_time();
 		IOLockLock(gGPULock);
 		/* a fence that was never issued is never done: refuse it, so that waiting for it cannot make gpuWait() declare the GPU dead for every client */

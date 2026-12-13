@@ -6246,7 +6246,15 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	/* the draws of this command buffer, submitted together and waited for once (rwa_draw_wait(false)) */
 	if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
 	    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
-		rw_print("the command buffer's work did not finish: %s\n", why);
+		static uint32_t said;
+		uint32_t n = __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED);
+
+		if (n < 16) {
+			rw_print("the command buffer's work did not finish: %s\n", why);
+		} else if ((n & 63u) == 0) {
+			rw_print("the command buffer's work did not finish (%u total, %u suppressed): %s\n",
+			    n + 1, n == 64 ? 48u : 63u, why);
+		}
 		_error = [[NSError errorWithDomain:@"HakiosMetal" code:3
 					  userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithUTF8String:why] }] retain];
 		_status = RW_CB_ERROR;
