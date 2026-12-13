@@ -23,6 +23,8 @@
 	// Apps SMMU.
 	smmu {
 		apps = <0x15000000>;
+		audio-stream = <0x1001 0x80>;
+		audio-stream-2 = <0x1041 0x20>;
 	};
 
 	// IPC blocks (AOSS QMP, IPCC, SMEM, TCSR SMEM hardware mutex).

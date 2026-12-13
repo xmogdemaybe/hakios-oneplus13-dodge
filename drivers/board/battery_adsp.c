@@ -2622,6 +2622,8 @@ qrtr_input(const uint8_t *data, uint32_t length)
 #define APM_CMD_GET_SPF_STATE     0x01001021u
 #define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
 #define GPR_BASIC_RSP_RESULT      0x02001005u
+#define GPR_DOMAIN_ID_ADSP        2u
+#define GPR_DOMAIN_ID_APPS        3u
 
 struct gpr_header {
 	uint32_t packet, domains, source_port, dest_port, token, opcode;
@@ -2630,7 +2632,12 @@ struct gpr_header {
 static uint32_t gpr_token, gpr_state, gpr_error, gpr_in, gpr_out;
 static bool gpr_answered, audio_up;
 static LCK_MTX_DECLARE(gpr_lock, &batt_dsp_lock_group);
+static LCK_MTX_DECLARE(gpr_tx_lock, &batt_dsp_lock_group);
 static void (*gpr_tap)(const uint8_t *data, uint32_t length);
+static hakios_apr_events_t gpr_event_handler;
+static uint32_t gpr_wait_token;
+static bool gpr_wait_active, gpr_wait_done;
+static struct hakios_apr_answer gpr_wait_answer;
 
 static void
 gpr_input(const uint8_t *data, uint32_t length)
@@ -2649,35 +2656,69 @@ gpr_input(const uint8_t *data, uint32_t length)
 		gpr_tap(data, length);
 	}
 	if ((h.packet & 15u) != 0 || header_size < sizeof(h) || (h.packet >> 8) != length ||
-	    header_size > length || (h.domains & 0xffffu) != 0x0203u || h.dest_port != 1 || h.source_port != 1) {
+	    header_size > length || (h.domains & 0xffffu) != 0x0203u) {
 		return;
 	}
+	uint32_t payload_len = length - header_size;
+	const uint8_t *payload = data + header_size;
+
 	gpr_in++;
-	if (length - header_size >= 4) {
-		memcpy(words, data + header_size, 4);
-	}
-	if (length - header_size >= 8) {
-		memcpy(words + 1, data + header_size + 4, 4);
-	}
-	printf("adsp: GPR reply opcode=%#x token=%u bytes=%u words=%#x,%#x\n",
-	    h.opcode, h.token, length - header_size, words[0], words[1]);
-	lck_mtx_lock(&gpr_lock);
-	if (h.token != gpr_token || os_atomic_load(&gpr_answered, acquire)) {
+	if (h.dest_port == 1 && h.source_port == 1) {
+		if (payload_len >= 4) {
+			memcpy(words, payload, 4);
+		}
+		if (payload_len >= 8) {
+			memcpy(words + 1, payload + 4, 4);
+		}
+		printf("adsp: GPR reply opcode=%#x token=%u bytes=%u words=%#x,%#x\n",
+		    h.opcode, h.token, payload_len, words[0], words[1]);
+		lck_mtx_lock(&gpr_lock);
+		if (h.token == gpr_token && !os_atomic_load(&gpr_answered, acquire)) {
+			if (h.opcode == APM_CMD_RSP_GET_SPF_STATE && payload_len >= 4) {
+				gpr_state = words[0];
+				gpr_error = 0;
+				os_atomic_store(&gpr_answered, true, release);
+			} else if (h.opcode == GPR_BASIC_RSP_RESULT && payload_len >= 8 &&
+			    words[0] == APM_CMD_GET_SPF_STATE) {
+				if (words[1]) {
+					gpr_error = words[1];
+					os_atomic_store(&gpr_answered, true, release);
+				}
+			}
+		}
 		lck_mtx_unlock(&gpr_lock);
 		return;
 	}
-	if (h.opcode == APM_CMD_RSP_GET_SPF_STATE && length - header_size >= 4) {
-		gpr_state = words[0];
-		gpr_error = 0;
-		os_atomic_store(&gpr_answered, true, release);
-	} else if (h.opcode == GPR_BASIC_RSP_RESULT && length - header_size >= 8 &&
-	    words[0] == APM_CMD_GET_SPF_STATE) {
-		if (words[1]) {
-			gpr_error = words[1];
-			os_atomic_store(&gpr_answered, true, release);
+
+	lck_mtx_lock(&gpr_lock);
+	if (gpr_wait_active && !gpr_wait_done && h.token == gpr_wait_token) {
+		uint32_t copy_len = payload_len < sizeof(gpr_wait_answer.words) ?
+		    payload_len : (uint32_t)sizeof(gpr_wait_answer.words);
+
+		bzero(&gpr_wait_answer, sizeof(gpr_wait_answer));
+		gpr_wait_answer.opcode = h.opcode;
+		gpr_wait_answer.token = h.token;
+		gpr_wait_answer.length = copy_len;
+		if (copy_len != 0) {
+			memcpy(gpr_wait_answer.words, payload, copy_len);
 		}
+		os_atomic_store(&gpr_wait_done, true, release);
+		lck_mtx_unlock(&gpr_lock);
+		return;
 	}
+	hakios_apr_events_t handler = gpr_event_handler;
+
 	lck_mtx_unlock(&gpr_lock);
+	if (handler != NULL) {
+		uint32_t aligned[64];
+		uint32_t copy_len = payload_len < sizeof(aligned) ? payload_len : (uint32_t)sizeof(aligned);
+
+		bzero(aligned, sizeof(aligned));
+		if (copy_len != 0) {
+			memcpy(aligned, payload, copy_len);
+		}
+		(void)handler(0, (uint16_t)h.dest_port, h.opcode, h.token, aligned, copy_len);
+	}
 }
 
 static bool
@@ -2975,6 +3016,14 @@ batt_dsp_gpr_tap(void (*tap)(const uint8_t *data, uint32_t length))
 	gpr_tap = tap;
 }
 
+void
+batt_dsp_gpr_events(hakios_apr_events_t handler)
+{
+	lck_mtx_lock(&gpr_lock);
+	gpr_event_handler = handler;
+	lck_mtx_unlock(&gpr_lock);
+}
+
 int
 batt_dsp_qrtr_data(const void *data, uint32_t length, uint32_t from_port, uint32_t to_node, uint32_t to_port)
 {
@@ -2991,9 +3040,102 @@ batt_dsp_gpr_send(const void *packet, uint32_t length)
 }
 
 bool
+batt_dsp_gpr_send_wait(uint32_t src_port, uint32_t dst_port, uint32_t token, uint32_t opcode,
+    const void *payload, uint32_t length, uint32_t wait_ms, struct hakios_apr_answer *answer)
+{
+	uint8_t packet[sizeof(struct gpr_header) + 1024];
+	struct gpr_header h;
+	uint32_t total = (uint32_t)sizeof(h) + length;
+	bool ok = false;
+
+	if (stopping || link_failed || !glink.channel[CHANNEL_GPR].open ||
+	    length > 1024 || (length != 0 && payload == NULL)) {
+		return false;
+	}
+	bzero(&h, sizeof(h));
+	h.packet = (total << 8) | (6u << 4);
+	h.domains = (GPR_DOMAIN_ID_APPS << 8) | GPR_DOMAIN_ID_ADSP;
+	h.source_port = src_port;
+	h.dest_port = dst_port;
+	h.opcode = opcode;
+
+	if (wait_ms == 0) {
+		lck_mtx_lock(&gpr_lock);
+		h.token = token != 0 ? token : ++gpr_token;
+		lck_mtx_unlock(&gpr_lock);
+		memcpy(packet, &h, sizeof(h));
+		if (length != 0) {
+			memcpy(packet + sizeof(h), payload, length);
+		}
+		if (glink_send(&glink.channel[CHANNEL_GPR], packet, total) != 0) {
+			return false;
+		}
+		gpr_out++;
+		return true;
+	}
+
+	lck_mtx_lock(&gpr_tx_lock);
+	lck_mtx_lock(&gpr_lock);
+	h.token = token != 0 ? token : ++gpr_token;
+	gpr_wait_token = h.token;
+	gpr_wait_active = true;
+	os_atomic_store(&gpr_wait_done, false, release);
+	lck_mtx_unlock(&gpr_lock);
+
+	memcpy(packet, &h, sizeof(h));
+	if (length != 0) {
+		memcpy(packet + sizeof(h), payload, length);
+	}
+	if (glink_send(&glink.channel[CHANNEL_GPR], packet, total) == 0) {
+		gpr_out++;
+		for (uint32_t ms = 0; ms < wait_ms && !stopping && !link_failed &&
+		    !os_atomic_load(&gpr_wait_done, acquire); ms++) {
+			sleep_ms(1);
+		}
+		lck_mtx_lock(&gpr_lock);
+		ok = os_atomic_load(&gpr_wait_done, acquire);
+		if (ok && answer != NULL) {
+			memcpy(answer, &gpr_wait_answer, sizeof(*answer));
+		}
+		gpr_wait_active = false;
+		lck_mtx_unlock(&gpr_lock);
+	} else {
+		lck_mtx_lock(&gpr_lock);
+		gpr_wait_active = false;
+		lck_mtx_unlock(&gpr_lock);
+	}
+	lck_mtx_unlock(&gpr_tx_lock);
+	return ok;
+}
+
+bool
 batt_dsp_audio_up(void)
 {
 	return audio_up;
+}
+
+bool
+batt_dsp_alive(void)
+{
+	return audio_up && !stopping && !link_failed && glink.channel[CHANNEL_GPR].open;
+}
+
+uint64_t
+batt_dsp_smem_phys(void)
+{
+	return (uint64_t)smem_phys;
+}
+
+const uint8_t *
+batt_dsp_fw_file(const char *name, uint64_t *size)
+{
+	return root_file(name, size);
+}
+
+void
+batt_dsp_fw_free(const uint8_t *data, uint64_t size)
+{
+	file_free(data, size, true);
 }
 
 int
@@ -3245,21 +3387,34 @@ step_link(void)
 static bool
 step_qrtr(void)
 {
-	unsigned services = 0;
+	unsigned services = 0, elapsed = 0, settled_at = 0;
 
 	if (!glink.channel[CHANNEL_QRTR].open) {
 		return false;
 	}
 	listen_seconds = 5;
 	announce("listen to QRTR on the channel: the DSP's hello (answered from the link's thread), and the services it tells of");
-	for (unsigned ms = 0; ms < listen_seconds * 1000 && !stopping; ms++) {
-		sleep_ms(1);
+	for (unsigned ms = 0; ms < listen_seconds * 1000 && !stopping && !link_failed; ms += 10) {
+		sleep_ms(10);
+		elapsed = ms + 10;
+		services = 0;
+		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+			services += qrtr_servers[i].there;
+		}
+		if (qrtr_hellos != 0 && services != 0) {
+			if (settled_at == 0) {
+				settled_at = elapsed;
+			} else if (elapsed - settled_at >= 250) {
+				break;
+			}
+		}
 	}
+	services = 0;
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
 	}
-	printf("adsp: %u: after %u s: %s; the DSP is node %u and has told of %u services; it looked for %u of ours; QRTR received %u "
-	    "and sent %u datagrams\n", step, listen_seconds,
+	printf("adsp: %u: after %u ms: %s; the DSP is node %u and has told of %u services; it looked for %u of ours; QRTR received %u "
+	    "and sent %u datagrams\n", step, elapsed,
 	    qrtr_hellos ? "HELLO BOTH WAYS" : "NO HELLO FROM THE DSP", qrtr_peer,
 	    services, qrtr_lookups, qrtr_in, qrtr_out);
 	return qrtr_hellos != 0 && services != 0 && !link_failed;
@@ -3439,7 +3594,9 @@ adsp_thread(__unused void *parameter, __unused wait_result_t result)
 		step = 10;
 		if (!stopping && step_qrtr()) {
 			step = 11;
-			step_gpr();
+			if (step_gpr()) {
+				hakios_sound_dsp_up();
+			}
 		}
 	}
 	while (!stopping && !glink.broken && glink.channel[CHANNEL_PMIC].open) {
@@ -3469,6 +3626,8 @@ hakios_battery_adsp_stop(void)
 	if (!mode) {
 		return;
 	}
+	/* Stop audio while link_thread is still alive so GPR STOP/CLOSE reach the DSP. */
+	hakios_sound_dsp_down();
 	stopping = true;
 	link_wanted = false;
 	battmgr_stop();
@@ -3492,6 +3651,7 @@ hakios_battery_adsp_stop(void)
 void
 hakios_battery_adsp_quiesce(void)
 {
+	hakios_sound_quiesce();
 	if (!mode) {
 		return;
 	}

@@ -99,8 +99,8 @@ SOC_SCHEMA = {
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True)},
-    'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
-             'camera_stream': ([int], False)},
+    'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'audio_stream_2': ([int], False),
+             'wifi_stream': ([int], False), 'camera_stream': ([int], False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
@@ -152,7 +152,8 @@ BOARD_SCHEMA = {
                   'sw_ctrl': (int, True), 'supplies': ([str], True), 'supply_mv': ([int], True), 'rf_clock': (str, True),
                   'firmware': (str, False), 'rampatch': (str, False), 'nvm': (str, False)},
     'bt_wcn6750': {'serial_engine': (int, True), 'wrapper': (int, True)},
-    'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
+    'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], False),
+                'reset': ([int], False), 'sd_enable': ([int], False),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
@@ -192,12 +193,12 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
                  'touch-synaptics': ('pins', 'spmi'),
-                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-pmih010x': ('spmi',), 'slider-ak09970': ('pins',),
+                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-aw88230': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-pmih010x': ('spmi',), 'slider-ak09970': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'battery-adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'wifi-wcn7850': ('smmu',),
                  'mic-wcd938x': ('pins', 'lpass'), 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
-STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
+STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-aw88230': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
 WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
@@ -219,6 +220,7 @@ FEATURE_BOOTARGS = {
     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
     'touch-synaptics': 'touchscreen=1',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
+    'speaker-aw88230': 'speaker_probe=N looks; sound=N with batt_dsp=4',
     'haptic-aw86927': 'haptic=N',
     'haptic-pmih010x': 'haptic=1..4',
     'slider-ak09970': 'slider=1 slider_power=1',
@@ -236,7 +238,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'battery-adsp': 'adsp', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'haptic-aw86927': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-aw88230': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750'}
 # ... and what a controller's driver uses of [touch] beyond what every one needs
@@ -620,7 +622,7 @@ def load_soc(path, problems):
                          'multiples of 4, below 0x100000')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
-        for key in ('audio_stream', 'wifi_stream', 'camera_stream'):
+        for key in ('audio_stream', 'audio_stream_2', 'wifi_stream', 'camera_stream'):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
@@ -765,10 +767,15 @@ def load(problems=None):
                              'command database has them ("ldoc2": up to 7 lower-case letters, digits and dots)')
         amps = data.get('speaker')
         if amps is not None:
-            wires = [amps['sda'], amps['scl']] + list(amps['interrupts']) + list(amps['sound_pins'])
-            if len(amps['interrupts']) != 2 or len(amps['sound_pins']) != 4 or any(not 0 <= pin <= 255 for pin in wires) or \
-                    len(set(wires)) != len(wires):
-                problems.add(f'{rel} [speaker]', 'sda, scl, the two interrupts and the four sound_pins are eight different pins of the SoC, 0 to 255')
+            interrupts = list(amps.get('interrupts', ()))
+            resets = list(amps.get('reset', ()))
+            sd_enables = list(amps.get('sd_enable', ()))
+            wires = [amps['sda'], amps['scl']] + interrupts + resets + sd_enables + list(amps['sound_pins'])
+            if ('interrupts' in amps and len(interrupts) != 2) or ('reset' in amps and len(resets) != 2) or \
+                    ('sd_enable' in amps and len(sd_enables) != 2) or len(amps['sound_pins']) != 4 or \
+                    any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
+                problems.add(f'{rel} [speaker]', 'sda, scl, sound_pins (4) and any optional interrupts/reset/sd_enable (2 each) '
+                             'are distinct pins of the SoC, 0 to 255')
             if not 0 <= amps.get('tdm', 0) <= 4:
                 problems.add(f'{rel} [speaker]', 'tdm is the TDM interface: 0 the primary, 1 the secondary, 2 the tertiary, 3 the quaternary, '
                              '4 the quinary')
@@ -1057,7 +1064,7 @@ def table_text(socs, boards):
                     '\t\t},']
         if 'smmu' in soc:
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
-                              for key in ('audio_stream', 'wifi_stream', 'camera_stream') if key in soc['smmu'])
+                              for key in ('audio_stream', 'audio_stream_2', 'wifi_stream', 'camera_stream') if key in soc['smmu'])
             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
         ipc = soc.get('ipc')
         if ipc:
@@ -1137,9 +1144,14 @@ def table_text(socs, boards):
             ]
         amps = board.get('speaker')
         if amps:
+            interrupts = amps.get('interrupts', [-1, -1])
+            resets = amps.get('reset', [-1, -1])
+            sd_enables = amps.get('sd_enable', [-1, -1])
             out.append(f'\t\t.speaker = {{ .sda = {amps["sda"]}, .scl = {amps["scl"]}, '
                        f'.address = {{ {amps["addresses"][0]:#04x}, {amps["addresses"][1]:#04x} }}, '
-                       f'.interrupt = {{ {amps["interrupts"][0]}, {amps["interrupts"][1]} }},\n\t\t\t'
+                       f'.interrupt = {{ {interrupts[0]}, {interrupts[1]} }}, '
+                       f'.reset = {{ {resets[0]}, {resets[1]} }}, '
+                       f'.sd_enable = {{ {sd_enables[0]}, {sd_enables[1]} }},\n\t\t\t'
                        f'.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
                        f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
         torch = board.get('torch')

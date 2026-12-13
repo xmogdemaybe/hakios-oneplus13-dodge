@@ -255,7 +255,7 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 /* the speakers' volume, as Darwin sets it (sys/board/audio.h): kept for the sink's driver to look at */
 static uint32_t volume_below, volume_generation;
-static bool volume_muted;
+static bool volume_muted, volume_boot_armed;
 
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
@@ -263,6 +263,13 @@ audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags
 	const struct hakios_audio_volume *volume = (const struct hakios_audio_volume *)data;
 	bool same;
 
+	if (command == HAKIOS_AUDIO_BOOT_ARM) {
+		lck_mtx_lock(&audio_lock);
+		volume_boot_armed = true;
+		lck_mtx_unlock(&audio_lock);
+		printf("hakios-audio: boot volume armed by userland\n");
+		return 0;
+	}
 	if (command != HAKIOS_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
@@ -293,6 +300,17 @@ hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation)
 	*generation = volume_generation;
 	lck_mtx_unlock(&audio_lock);
 	return *generation != 0;
+}
+
+bool
+hakios_audio_boot_armed(void)
+{
+	bool armed;
+
+	lck_mtx_lock(&audio_lock);
+	armed = volume_boot_armed;
+	lck_mtx_unlock(&audio_lock);
+	return armed;
 }
 
 static const struct cdevsw audio_cdevsw = {

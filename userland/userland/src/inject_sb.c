@@ -36,7 +36,9 @@
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <mach-o/dyld.h>
 #include <mach/mach_time.h>
 #include <notify.h>
@@ -131,6 +133,7 @@ watch_main_loop(void)
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 #include "coremotion_fix.h"
+#include "board/audio.h"
 #define CACHE_BASE 0x180000000UL                /* where the cache was built to be, before the slide */
 
 static uintptr_t slide;
@@ -2083,6 +2086,48 @@ slider_dnd_sync(dispatch_queue_t queue, int token, unsigned retries)
 	}
 }
 
+static void
+audio_init_volume_zero(void)
+{
+	Class cls = objc_getClass("AVSystemController");
+	if (cls == Nil) {
+		dlopen("/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience", RTLD_NOW);
+		cls = objc_getClass("AVSystemController");
+	}
+	id ctrl = cls != Nil ? sb_send0((id)cls, "sharedAVSystemController") : nil;
+	if (ctrl == nil) {
+		say("hakios: audio: AVSystemController unavailable; leaving DSP muted\n");
+		return;
+	}
+	SEL set_sel = sel_registerName("setVolumeTo:forCategory:");
+	SEL get_sel = sel_registerName("getVolume:forCategory:");
+	if (class_getInstanceMethod(object_getClass(ctrl), set_sel) == NULL) {
+		say("hakios: audio: setVolumeTo:forCategory: missing; leaving DSP muted\n");
+		return;
+	}
+	BOOL ok_av = ((BOOL (*)(id, SEL, float, CFStringRef))objc_msgSend)(ctrl, set_sel, 0.0f, CFSTR("Audio/Video"));
+	BOOL ok_ring = ((BOOL (*)(id, SEL, float, CFStringRef))objc_msgSend)(ctrl, set_sel, 0.0f, CFSTR("Ringtone"));
+	float v_av = -1.0f, v_ring = -1.0f;
+	if (class_getInstanceMethod(object_getClass(ctrl), get_sel) != NULL) {
+		((BOOL (*)(id, SEL, float *, CFStringRef))objc_msgSend)(ctrl, get_sel, &v_av, CFSTR("Audio/Video"));
+		((BOOL (*)(id, SEL, float *, CFStringRef))objc_msgSend)(ctrl, get_sel, &v_ring, CFSTR("Ringtone"));
+	}
+	say("hakios: audio: initial volume set to 0%% (av ok=%d val=%.2f, ring ok=%d val=%.2f)\n",
+	    ok_av ? 1 : 0, v_av, ok_ring ? 1 : 0, v_ring);
+	if (!ok_av && v_av > 0.02f) {
+		say("hakios: audio: Audio/Video volume not zero (%.2f); leaving DSP muted\n", v_av);
+		return;
+	}
+	int fd = open(HAKIOS_AUDIO_DEVICE, O_RDWR);
+	if (fd >= 0) {
+		int rc = ioctl(fd, HAKIOS_AUDIO_BOOT_ARM);
+		close(fd);
+		say("hakios: audio: boot arm ioctl rc=%d\n", rc);
+	} else {
+		say("hakios: audio: open %s failed (%d)\n", HAKIOS_AUDIO_DEVICE, errno);
+	}
+}
+
 /* Synchronize ringer HUD and Do Not Disturb mode with com.hakios.slider state. */
 static void
 slider_focus(int token, bool hud)
@@ -2285,6 +2330,7 @@ hakios_springboard_init(void)
 					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 						slider_ready = true;
 						say("hakios: slider: ready after %u checks (ui=%d)\n", checks, has_ui ? 1 : 0);
+						audio_init_volume_zero();
 						slider_focus(slider_token, false);
 					});
 				}

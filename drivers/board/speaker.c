@@ -116,22 +116,77 @@ show_pin(unsigned pin, const char *what)
 	    (((cfg >> 6) & 7) + 1) * 2, (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") : "input", io & 1);
 }
 
+static bool
+has_speaker(void)
+{
+	return hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board_has(HAKIOS_HAS_SPEAKER_AW88230);
+}
+
+static bool
+is_aw88230(void)
+{
+	return hakios_board_has(HAKIOS_HAS_SPEAKER_AW88230);
+}
+
+static void
+reset_amplifiers(void)
+{
+	const struct hakios_board *b = hakios_board();
+	bool any = false;
+
+	for (unsigned i = 0; i < 2; i++) {
+		if (b->speaker.reset[i] < 0) {
+			continue;
+		}
+		unsigned pin = (unsigned)b->speaker.reset[i];
+		/*
+		 * Hardware reset pulse (aw882xx_hw_reset): LOW 1 ms, HIGH 2 ms.
+		 * On SM8750 GPIO 2 is an EGPIO owned by the audio island until bit 12 (EGPIO_ENABLE) is set.
+		 */
+		uint32_t cfg = CFG_FUNCTION(0) | CFG_DRIVE_MA(8) | CFG_OUTPUT | CFG_PULL_UP |
+		    (pin == 2 ? (1u << 12) : 0);
+
+		wr(GPIO_CFG(pin), cfg);
+		wr(GPIO_IO(pin), 0);
+		wait_ms(1);
+		wr(GPIO_IO(pin), 2);
+		wait_ms(2);
+		any = true;
+	}
+	if (any) {
+		wait_ms(20);
+		say("speaker: reset pins (gpio%d, gpio%d) pulsed and released\n",
+		    b->speaker.reset[0], b->speaker.reset[1]);
+	}
+}
+
 static void
 show_pins(void)
 {
+	const struct hakios_board *b = hakios_board();
 	/* the sound's own pins, as the board has them (board/sound.c sets them up) */
 	static const char *const sound[4] = { "the sound's bit clock", "the sound's frame sync", "the sound's data in", "the sound's data out" };
 
 	show_pin(PIN_SDA, "I2C data");
 	show_pin(PIN_SCL, "I2C clock");
 	for (unsigned i = 0; i < 4; i++) {
-		show_pin(hakios_board()->speaker.sound_pin[i], sound[i]);
+		show_pin(b->speaker.sound_pin[i], sound[i]);
 	}
 	for (unsigned i = 0; i < 2; i++) {
-		char what[40];
+		char what[48];
 
-		snprintf(what, sizeof(what), "the amplifier %#x's interrupt", hakios_board()->speaker.address[i]);
-		show_pin(hakios_board()->speaker.interrupt[i], what);
+		if (b->speaker.interrupt[i] >= 0) {
+			snprintf(what, sizeof(what), "the amplifier %#x's interrupt", b->speaker.address[i]);
+			show_pin((unsigned)b->speaker.interrupt[i], what);
+		}
+		if (b->speaker.reset[i] >= 0) {
+			snprintf(what, sizeof(what), "the amplifier %#x's reset", b->speaker.address[i]);
+			show_pin((unsigned)b->speaker.reset[i], what);
+		}
+		if (b->speaker.sd_enable[i] >= 0) {
+			snprintf(what, sizeof(what), "the amplifier %#x's SD_n enable", b->speaker.address[i]);
+			show_pin((unsigned)b->speaker.sd_enable[i], what);
+		}
 	}
 }
 
@@ -236,6 +291,7 @@ amplifier_name(uint16_t id)
 
 #define AW_ID                   0x00            /* reads the chip ID; 0x55aa written resets the chip */
 #define AW_ID_AW88261           0x2113
+#define AW_ID_AW88230           0x2308
 #define AW_SOFT_RESET           0x55aa
 #define AW_SYSST                0x01
 #define AW_SYSINT               0x02            /* read: cleared */
@@ -293,13 +349,14 @@ struct amplifier {
 	uint8_t address;
 	unsigned device;                /* the file's device number for it (Android's sound-channel) */
 	char where[20];                 /* for the log: "0x35, slot 0" */
-	uint16_t profile[64][2];        /* register, value */
+	uint16_t profile[96][2];        /* register, value (aw88461 profile carries 75) */
 	unsigned count;
 	uint16_t sysctrl;               /* what the profile has for 0x04, 0x08 and 0x05 */
 	uint16_t i2sctrl3;
 	uint16_t volume_at;             /* Android's level: from the profile's 0x05, in eighths of a dB of attenuation */
 	uint16_t volume;                /* where it is now */
 	uint16_t volume_high;           /* the profile's bits 15:10 of 0x05, which the volume leaves as they are */
+	bool missing;                   /* absent at prepare() time: skipped while its brother plays */
 	bool prepared, started;
 	bool down_pending;              /* told to power down, and not yet read back so: tried again (stop, quiesce) */
 	unsigned down_tries;
@@ -453,7 +510,8 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 			acf_monitor(device, acf + offset, (uint64_t)offset + length <= size ? length : 0);
 			continue;
 		}
-		if (kind != ACF_DATA_REGISTERS || profile != ACF_PROFILE_MUSIC || strcmp(name, "aw88261") != 0) {
+		if (kind != ACF_DATA_REGISTERS || profile != ACF_PROFILE_MUSIC ||
+		    (strcmp(name, "aw88261") != 0 && strncmp(name, "aw88461", 7) != 0)) {
 			continue;
 		}
 		for (unsigned i = 0; i < 2; i++) {
@@ -468,7 +526,7 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 		checksum = le32(block);
 		data_length = le32(block + 0x10);
 		count = le32(block + ACF_BLOCK_HEADER);
-		if (ACF_BLOCK_HEADER + data_length > length || data_length != 4 + 4 * count || count > 64 ||
+		if (ACF_BLOCK_HEADER + data_length > length || data_length != 4 + 4 * count || count > 96 ||
 		    le32(block + 0x20) != 2 || le32(block + 0x24) != 2) {
 			say("speaker: device %u's Music profile is not a list of 16-bit registers (%u bytes, %u registers)\n", device,
 			    data_length, count);
@@ -496,6 +554,9 @@ acf_profiles(const uint8_t *acf, uint64_t size)
 		for (unsigned r = 0; r < a->count; r++) {
 			uint16_t reg = a->profile[r][0], value = a->profile[r][1];
 
+			if (reg == 0xff) {
+				break;  /* aw88461 register list terminator */
+			}
 			if (reg == AW_SYSCTRL) {
 				a->sysctrl = value;
 				have[0] = true;
@@ -666,6 +727,14 @@ set_volume(struct amplifier *a, uint16_t volume)
 	if (volume < a->volume_at) {
 		volume = a->volume_at;  /* never louder than Android */
 	}
+	if (is_aw88230()) {
+		/* Keep AW88230 at Android's playing level (0xc040); attenuation rides the AudioReach VOL module. */
+		if (broken || !put(a, AW_SYSCTRL2, (uint16_t)(a->volume_high | 0x40))) {
+			return false;
+		}
+		a->volume = volume;
+		return true;
+	}
 	/* (the other bits as the profile has them and as they were written: not read first, for a quick fade) */
 	value = (uint16_t)(a->volume_high | (volume / VOLUME_STEP) << 6 | volume % VOLUME_STEP);
 	if (broken || !put(a, AW_SYSCTRL2, value)) {
@@ -689,8 +758,10 @@ faulty(struct amplifier *a, uint16_t *status)
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) || hakios_board()->pins.tlmm == 0) {
-		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\", or its SoC file has no pins { }\n");
+	unsigned ready = 0;
+
+	if (!has_speaker() || hakios_board()->pins.tlmm == 0) {
+		say("speaker: not on this board: its board.dts lists no \"speaker-aw88261\" or \"speaker-aw88230\", or its SoC file has no pins { }\n");
 		return false;
 	}
 	if (!wired()) {
@@ -701,6 +772,12 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	}
 	broken = false;
+	for (unsigned i = 0; i < 2; i++) {
+		amplifiers[i].missing = false;
+		amplifiers[i].prepared = false;
+		amplifiers[i].started = false;
+	}
+	reset_amplifiers();
 	say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
 	show_pins();
 	if (!acf_profiles(acf, size)) {
@@ -711,20 +788,41 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 		uint16_t id = 0, h4 = 0, h3 = 0, l4 = 0, l3 = 0, icalk_bits, vcalk_bits;
 		int icalk, vcalk;
 		uint16_t vcalb, ef_or = 0;
+		bool got_id = false;
+		unsigned max_tries = is_aw88230() ? 4 : 1;
 
-		if (!get(a, AW_ID, &id)) {
+		for (unsigned tries = 0; tries < max_tries; tries++) {
+			if (get(a, AW_ID, &id)) {
+				got_id = true;
+				break;
+			}
+			if (tries + 1 < max_tries) {
+				say("speaker: the amplifier %s: ID did not answer yet (try %u/%u), waiting\n",
+				    a->where, tries + 1, max_tries);
+				wait_ms(1000);
+			}
+		}
+		if (!got_id) {
+			if (is_aw88230()) {
+				say("speaker: nobody at I2C address %#x: marking missing (its brother may still play)\n", a->address);
+				a->missing = true;
+				continue;
+			}
 			say("speaker: nobody at I2C address %#x: not powered, or not there\n", a->address);
 			power_down_now("an amplifier does not answer");
 			return false;
 		}
 		say("speaker: the amplifier %s: chip ID 0x%04x, %s\n", a->where, id, amplifier_name(id));
-		if (id != AW_ID_AW88261) {
+		if (is_aw88230() ? (id != AW_ID_AW88230) : (id != AW_ID_AW88261)) {
 			return false;
 		}
 		if (!get(a, AW_EFRH4, &h4) || !get(a, AW_EFRH3, &h3) || !get(a, AW_EFRL4, &l4) || !get(a, AW_EFRL3, &l3)) {
 			return false;
 		}
 		for (unsigned r = 0; r < a->count; r++) {
+			if (a->profile[r][0] == 0xff) {
+				break;
+			}
 			if (a->profile[r][0] == AW_DBGCTRL) {
 				ef_or = a->profile[r][1] & DBGCTRL_EF_OR;
 			}
@@ -753,6 +851,9 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 			uint8_t reg = (uint8_t)a->profile[r][0];
 			uint16_t value = a->profile[r][1], now;
 
+			if (a->profile[r][0] == 0xff) {
+				break;
+			}
 			switch (reg) {
 			case AW_SYSINTM:
 				value = SYSINTM_DEFAULT;
@@ -779,8 +880,13 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 		if (!put(a, AW_VSNTM1, vcalb) || !set_volume(a, VOLUME_LOWEST)) {
 			return false;
 		}
+		ready++;
 	}
-	say("speaker: BOTH AMPLIFIERS ARE CONFIGURED as Android's Music profile has them: powered down, muted, at the lowest volume\n");
+	if (ready == 0) {
+		say("speaker: no amplifier answered on the I2C bus\n");
+		return false;
+	}
+	say("speaker: %u AMPLIFIER(S) CONFIGURED as Android's Music profile has them: powered down, muted, at the lowest volume\n", ready);
 	return true;
 }
 
@@ -788,19 +894,24 @@ bool
 hakios_speaker_start(void)
 {
 	/*
-	 * Both prepared, before either is started. A preparing that stopped at the second (another chip there, its fuses
-	 * not read) leaves the first prepared and not broken: asked to start, the first would be powered up and unmuted,
-	 * and the second's "not prepared" would then end it with false -- the first left running and unmuted, nothing
-	 * powered down, by a start that says it did not start.
+	 * Every present amplifier must be prepared before any is started.
 	 */
-	if (broken || !amplifiers[0].prepared || !amplifiers[1].prepared) {
+	if (broken || (!amplifiers[0].prepared && !amplifiers[1].prepared)) {
 		return false;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (!amplifiers[i].missing && !amplifiers[i].prepared) {
+			return false;
+		}
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint16_t status = 0, interrupts = 0;
 		unsigned tries;
 
+		if (a->missing) {
+			continue;
+		}
 		if (broken || !a->prepared) {
 			return false;
 		}
@@ -823,8 +934,11 @@ hakios_speaker_start(void)
 		say("speaker: the amplifier %s: status 0x%04x: its PLL %s\n", a->where, status, tries < STATUS_TRIES ?
 		    "IS LOCKED to the bit clock" : "DOES NOT LOCK: no clock?");
 		if (tries == STATUS_TRIES) {
-			power_down_now("an amplifier's PLL does not lock");
-			return false;
+			if (!is_aw88230()) {
+				power_down_now("an amplifier's PLL does not lock");
+				return false;
+			}
+			say("speaker: the amplifier %s: continuing without PLL lock (bit clock arrives with DSP samples)\n", a->where);
 		}
 		say("speaker: the amplifier %s: amplifier power-down off\n", a->where);
 		if (!sysctrl(a, SYSCTRL_AMPPD, false)) {
@@ -841,25 +955,42 @@ hakios_speaker_start(void)
 			wait_ms(2);
 		}
 		say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
-		if ((status & SYSST_FAULTS) != 0 || (status & SYSST_CHECK) != SYSST_CHECK) {
-			power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier's status is not as "
-			    "the driver wants it");
-			return false;
-		}
-		if (!put(a, AW_I2SCTRL3, a->i2sctrl3) ||        /* the feedback on, as the profile has it */
-		    !sysctrl(a, SYSCTRL_ULS_HMUTE, false) || !sysctrl(a, SYSCTRL_HMUTE, false)) {
-			return false;
+		if (is_aw88230()) {
+			if ((status & (SYSST_FAULTS & ~SYSST_NOCLKS)) != 0) {
+				power_down_now("an amplifier reports a fault");
+				return false;
+			}
+			/* Android's playing state on AW88230: 0x04 = 0x7240, 0x05 = 0xc040, TXEN set in 0x08. */
+			if (!put(a, AW_SYSCTRL, 0x7240) || !put(a, AW_SYSCTRL2, 0xc040) ||
+			    !put(a, AW_I2SCTRL3, (uint16_t)(a->i2sctrl3 | I2SCTRL3_TXEN))) {
+				return false;
+			}
+		} else {
+			if ((status & SYSST_FAULTS) != 0 || (status & SYSST_CHECK) != SYSST_CHECK) {
+				power_down_now((status & SYSST_FAULTS) ? "an amplifier reports a fault" : "an amplifier's status is not as "
+				    "the driver wants it");
+				return false;
+			}
+			if (!put(a, AW_I2SCTRL3, a->i2sctrl3) ||        /* the feedback on, as the profile has it */
+			    !sysctrl(a, SYSCTRL_ULS_HMUTE, false) || !sysctrl(a, SYSCTRL_HMUTE, false)) {
+				return false;
+			}
 		}
 		if (!get(a, AW_SYSINT, &interrupts) || !get(a, AW_SYSINT, &interrupts) || !put(a, AW_SYSINTM, SYSINTM_DEFAULT)) {
 			power_down_now("the interrupts could not be read");
 			return false;
 		}
 		if (faulty(a, &status)) {
-			say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
-			power_down_now("an amplifier reports a fault");
-			return false;
+			if (!is_aw88230() || (status & (SYSST_FAULTS & ~SYSST_NOCLKS)) != 0) {
+				say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
+				power_down_now("an amplifier reports a fault");
+				return false;
+			}
+			say("speaker: the amplifier %s: status 0x%04x (only NOCLKS before DSP samples)\n", a->where, status);
 		}
-		say("speaker: THE AMPLIFIER %s RUNS, unmuted at the lowest volume (status 0x%04x)\n", a->where, status);
+		say("speaker: THE AMPLIFIER %s RUNS%s (status 0x%04x)\n", a->where,
+		    is_aw88230() ? ", in Android's playing state (0x04=0x7240, 0x05=0xc040)" : ", unmuted at the lowest volume",
+		    status);
 	}
 	return true;
 }
@@ -869,10 +1000,23 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	uint16_t status;
 
+	if (is_aw88230()) {
+		/* AW88230 stays at Android's 0xc040; attenuation rides DSP VOL 0x6004. Do not call
+		 * hakios_speaker_healthy() here: SYSST_NOCLKS is expected before DSP samples start. */
+		for (unsigned i = 0; i < 2; i++) {
+			if (!amplifiers[i].missing && !amplifiers[i].started) {
+				return false;
+			}
+		}
+		return !broken;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below;
 
+		if (a->missing) {
+			continue;
+		}
 		if (broken || !a->started) {
 			return false;
 		}
@@ -889,6 +1033,10 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 		for (unsigned i = 0; i < 2; i++) {
 			struct amplifier *a = &amplifiers[i];
 			uint32_t target = below > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume_at + below, next;
+
+			if (a->missing) {
+				continue;
+			}
 
 			if (target > VOLUME_LOWEST) {
 				target = VOLUME_LOWEST;
@@ -933,6 +1081,9 @@ hakios_speaker_healthy(void)
 			continue;
 		}
 		if (faulty(a, &status)) {
+			if (is_aw88230() && (status & (SYSST_FAULTS & ~SYSST_NOCLKS)) == 0) {
+				continue;
+			}
 			say("speaker: the amplifier %s: status 0x%04x\n", a->where, status);
 			power_down_now("an amplifier reports a fault");
 			return false;
@@ -1026,12 +1177,14 @@ hakios_speaker_stop(void)
 		if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
 			return;
 		}
-		while (a->volume < VOLUME_LOWEST) {
-			if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
-			    VOLUME_STEP))) {
-				return;
+		if (!is_aw88230()) {
+			while (a->volume < VOLUME_LOWEST) {
+				if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
+				    VOLUME_STEP))) {
+					return;
+				}
+				wait_ms(1);
 			}
-			wait_ms(1);
 		}
 		if (!sysctrl(a, SYSCTRL_HMUTE, true) || !put(a, AW_I2SCTRL3, (uint16_t)(a->i2sctrl3 & ~I2SCTRL3_TXEN))) {
 			return;
@@ -1083,10 +1236,24 @@ show_amplifiers(void)
 		const char *name;
 	} more[] = { { 0x01, "status" }, { 0x04, "system control" }, { 0x06, "I2S control" } };
 
+	reset_amplifiers();
 	for (unsigned i = 0; i < 2; i++) {
 		uint16_t id = 0, value = 0;
+		bool got_id = false;
+		unsigned max_tries = is_aw88230() ? 4 : 1;
 
-		if (!register_read(amplifiers[i].address, AW_ID, &id)) {
+		for (unsigned tries = 0; tries < max_tries; tries++) {
+			if (register_read(amplifiers[i].address, AW_ID, &id)) {
+				got_id = true;
+				break;
+			}
+			if (tries + 1 < max_tries) {
+				say("speaker: the amplifier %s: ID did not answer yet (try %u/%u), waiting\n",
+				    amplifiers[i].where, tries + 1, max_tries);
+				wait_ms(500);
+			}
+		}
+		if (!got_id) {
 			say("speaker: nobody at I2C address %#x: not powered, or not there\n", amplifiers[i].address);
 			continue;
 		}
@@ -1165,9 +1332,9 @@ hakios_speaker_init(void)
 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (!has_speaker()) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
+		say("speaker: disabled: this board's board.dts lists no \"speaker-aw88261\" or \"speaker-aw88230\"\n");
 		probe_level = 0;
 		return;
 	}
