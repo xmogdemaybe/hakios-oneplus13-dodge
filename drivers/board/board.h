@@ -75,6 +75,7 @@ enum {
 	HAKIOS_HAS_SLIDER_AK09970  = 1u << 27,  /* AK09970 alert slider on GPIO80/81 (board/slider_ak09970.inc) */
 	HAKIOS_HAS_GPU_A830        = 1u << 28,  /* SM8750 Adreno 830 GPU (board/adreno8/) */
 	HAKIOS_HAS_SPEAKER_AW88230 = 1u << 29,  /* two Awinic AW88230 amplifiers on I2C + AudioReach (board/speaker.c, board/sound.c) */
+	HAKIOS_HAS_BLUETOOTH_WCN7850 = 1u << 30, /* WCN7850 Bluetooth on SM8750 SE14 UART (board/bt_wcn7850.c, board/bt_host.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
