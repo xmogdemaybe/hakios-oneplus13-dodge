@@ -5377,11 +5377,13 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                bound->back[bound->num_back].offset = (unsigned)boffset;
                bound->back[bound->num_back].size = (unsigned)left;
                bound->num_back++;
-            } else if (!r->write && boffset % device->ssbo_offset_align != 0 && b->map) {
+            } else if (!r->write && boffset % device->ssbo_offset_align != 0) {
+               /* read-only unaligned copy done by the GPU so it follows earlier GPU writes
+                * (including unbind_stage writebacks and unfinished draws) in stream order */
                size_t left = r->size ? MIN2((size_t)r->size, b->size - MIN2(b->size, boffset))
                                      : MIN2(b->size - MIN2(b->size, boffset), (size_t)RWA_UNSIZED_COPY);
                struct pipe_resource *copy =
-                  pipe_buffer_create(device->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM,
+                  pipe_buffer_create(device->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
                                      (unsigned)MAX2(left, 4));
                if (!copy) {
                   say(why, why_size, "%s reads buffer %u at offset %zu, which this GPU cannot "
@@ -5389,9 +5391,11 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                       name, r->index, boffset);
                   return -1;
                }
-               if (left)
-                  pipe->buffer_subdata(pipe, copy, PIPE_MAP_WRITE, 0, (unsigned)left,
-                                       (const char *)b->map + boffset);
+               if (left) {
+                  struct pipe_box box;
+                  u_box_1d((int)boffset, (int)left, &box);
+                  pipe->resource_copy_region(pipe, copy, 0, 0, 0, 0, b->res, 0, &box);
+               }
                sb[r->index].buffer = copy;
                sb[r->index].buffer_offset = 0;
                sb[r->index].buffer_size = (unsigned)left;
@@ -6141,6 +6145,8 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
     */
    int rc = finish_or_say_why(device, true, "dispatch", why, why_size);
    unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
+   if (rc == 0 && bound.num_back)
+      rc = finish_or_say_why(device, true, "dispatch-writeback", why, why_size);
    return rc;
 }
 
