@@ -19,6 +19,8 @@
 #define BT_WCN7850_H4_SCO       0x03u
 #define BT_WCN7850_H4_EVT       0x04u
 #define BT_WCN7850_H4_ISO       0x05u
+#define BT_WCN7850_H4_PERI_CMD  0x31u
+#define BT_WCN7850_H4_PERI_EVT  0x34u
 
 #define BT_WCN7850_IBS_WAKE_ACK 0xfcu
 #define BT_WCN7850_IBS_WAKE_IND 0xfdu
@@ -31,19 +33,25 @@
 #define BT_WCN7850_OP_LOG       0xfc17u
 #define BT_WCN7850_OP_BAUD      0xfc48u
 #define BT_WCN7850_OP_RESET     0x0c03u
+#define BT_WCN7850_OP_READ_VER  0x1001u
 
 #define BT_WCN7850_EDL_VERSION  0x19u
 #define BT_WCN7850_EDL_TLV      0x1eu
 #define BT_WCN7850_EDL_BUILD    0x20u
 #define BT_WCN7850_EDL_BOARD_ID 0x23u
+#define BT_WCN7850_EDL_CFG      0x28u
 #define BT_WCN7850_EDL_SEG_MAX  243u
 
 #define BT_WCN7850_BAUD_115200  0x00u
 #define BT_WCN7850_BAUD_3000000 0x0eu
+#define BT_WCN7850_BAUD_3200000 0x11u
+#define BT_WCN7850_BAUD_8000000 0x15u
 
 #define BT_WCN7850_NVM_BD_ADDR  2u
 #define BT_WCN7850_NVM_HCI      17u
 #define BT_WCN7850_NVM_SLEEP    27u
+
+#define BT_WCN7850_PROD_BRAHMA  0x21u
 
 struct bt_wcn7850_ver {
 	uint32_t product;
@@ -98,32 +106,46 @@ bt_wcn7850_parse_board_id(const uint8_t *ev, unsigned len, uint16_t *board_id)
 	return true;
 }
 
+/* Build rampatch filename for the detected product (Brahma 0x21 uses brhbtfw*, Hamilton uses hmtbtfw*). */
+static inline void
+bt_wcn7850_patch_name(uint32_t product, uint8_t rom_ver, char *out, size_t cap)
+{
+	const char *pfx = (product == BT_WCN7850_PROD_BRAHMA) ? "brhbtfw" : "hmtbtfw";
+
+	if (out == NULL || cap == 0) {
+		return;
+	}
+	snprintf(out, cap, "%s%02x.tlv", pfx, rom_ver);
+}
+
 /* Build candidate NVM filenames in lookup order (board-specific 2/3-digit, 4-digit, generic .bin). */
 static inline unsigned
-bt_wcn7850_nvm_names(uint8_t rom_ver, uint16_t board_id, char out[3][32])
+bt_wcn7850_nvm_names(uint32_t product, uint8_t rom_ver, uint16_t board_id, char out[3][32])
 {
+	const char *pfx = (product == BT_WCN7850_PROD_BRAHMA) ? "brhbtnv" : "hmtnv";
 	unsigned count = 0;
 
 	if (board_id != 0) {
-		snprintf(out[count++], 32, (board_id & 0xff00u) ? "hmtnv%02x.b%x" : "hmtnv%02x.b%02x",
-		    rom_ver, board_id);
-		snprintf(out[count], 32, "hmtnv%02x.b%04x", rom_ver, board_id);
+		snprintf(out[count++], 32, (board_id & 0xff00u) ? "%s%02x.b%x" : "%s%02x.b%02x",
+		    pfx, rom_ver, board_id);
+		snprintf(out[count], 32, "%s%02x.b%04x", pfx, rom_ver, board_id);
 		if (strcmp(out[count], out[0]) != 0) {
 			count++;
 		}
 	}
-	snprintf(out[count++], 32, "hmtnv%02x.bin", rom_ver);
+	snprintf(out[count++], 32, "%s%02x.bin", pfx, rom_ver);
 	return count;
 }
 
 /*
  * Patch a WCN7850 NVM TLV image in-place for the host UART:
- * - tag 17 (HCI transport): IBS off (bit 7 = 0), baud code set for 115200 or 3000000 (required)
- * - tag 27 (deep sleep): disabled
+ * - tag 17 (HCI transport): IBS off (bit 7 = 0), baud code set for 115200/3000000/3200000/8000000 (required)
+ * - tag 27 (deep sleep): disabled (data[1] bit 0 on Brahma 0x21, data[0] bit 0 otherwise)
  * - tag 2  (BD_ADDR): set to bd_addr in reversed byte order when has_bd_addr is true
  */
 static inline bool
-bt_wcn7850_nvm_patch(uint8_t *buf, unsigned len, uint32_t baud, const uint8_t bd_addr[6], bool has_bd_addr)
+bt_wcn7850_nvm_patch(uint8_t *buf, unsigned len, uint32_t product, uint32_t baud, const uint8_t bd_addr[6],
+    bool has_bd_addr)
 {
 	uint32_t at = 0, tl, tlv_len, i = 0;
 	uint8_t baud_code;
@@ -136,6 +158,10 @@ bt_wcn7850_nvm_patch(uint8_t *buf, unsigned len, uint32_t baud, const uint8_t bd
 		baud_code = BT_WCN7850_BAUD_115200;
 	} else if (baud == 3000000u) {
 		baud_code = BT_WCN7850_BAUD_3000000;
+	} else if (baud == 3200000u) {
+		baud_code = BT_WCN7850_BAUD_3200000;
+	} else if (baud == 8000000u) {
+		baud_code = BT_WCN7850_BAUD_8000000;
 	} else {
 		return false;
 	}
@@ -161,9 +187,14 @@ bt_wcn7850_nvm_patch(uint8_t *buf, unsigned len, uint32_t baud, const uint8_t bd
 			buf[d] &= 0x7fu;
 			buf[d + 1] = baud_code;
 			found_hci = true;
-		} else if (id == BT_WCN7850_NVM_SLEEP && dlen >= 2u) {
-			buf[d] &= 0xfeu;
-			buf[d + 1] = 0;
+		} else if (id == BT_WCN7850_NVM_SLEEP) {
+			if (product == BT_WCN7850_PROD_BRAHMA) {
+				if (dlen >= 2u) {
+					buf[d + 1] &= 0xfeu;
+				}
+			} else if (dlen >= 1u) {
+				buf[d] &= 0xfeu;
+			}
 		} else if (id == BT_WCN7850_NVM_BD_ADDR && dlen == 6u && has_bd_addr && bd_addr != NULL) {
 			for (unsigned b = 0; b < 6u; b++) {
 				buf[d + b] = bd_addr[5u - b];
@@ -172,6 +203,57 @@ bt_wcn7850_nvm_patch(uint8_t *buf, unsigned len, uint32_t baud, const uint8_t bd
 		i += 12u + dlen;
 	}
 	return found_hci;
+}
+
+/*
+ * Truncate a WCN7850 NVM TLV image on a clean tag boundary <= max_len and update
+ * the Type-2 (and optional outer Type-4) TLV length header in-place so the controller
+ * sees a complete TLV container and commits all preceding tags (e.g. tag 17 / tag 27).
+ * Returns the new byte length, or 0 if the TLV header is invalid.
+ */
+static inline unsigned
+bt_wcn7850_nvm_truncate(uint8_t *buf, unsigned len, unsigned max_len)
+{
+	uint32_t at = 0, tl, tlv_len, i = 0, kept = 0;
+
+	if (buf == NULL || len < 8u) {
+		return 0;
+	}
+	tl = bt_wcn7850_le32(buf);
+	if ((tl & 0xffu) == 4u && len > 8u) {
+		at = 4u;
+		tl = bt_wcn7850_le32(buf + 4);
+	}
+	tlv_len = tl >> 8;
+	if ((tl & 0xffu) != 2u || at + 4u + tlv_len > len) {
+		return 0;
+	}
+	if (max_len >= at + 4u + tlv_len) {
+		return at + 4u + tlv_len;
+	}
+	while (i + 12u <= tlv_len) {
+		uint16_t dlen = bt_wcn7850_le16(buf + at + 4u + i + 2u);
+		uint32_t next = i + 12u + dlen;
+
+		if (next > tlv_len || at + 4u + next > max_len) {
+			break;
+		}
+		kept = next;
+		i = next;
+	}
+	buf[at + 0u] = 2u;
+	buf[at + 1u] = (uint8_t)(kept & 0xffu);
+	buf[at + 2u] = (uint8_t)((kept >> 8) & 0xffu);
+	buf[at + 3u] = (uint8_t)((kept >> 16) & 0xffu);
+	if (at == 4u) {
+		uint32_t outer = kept + 4u;
+
+		buf[0] = 4u;
+		buf[1] = (uint8_t)(outer & 0xffu);
+		buf[2] = (uint8_t)((outer >> 8) & 0xffu);
+		buf[3] = (uint8_t)((outer >> 16) & 0xffu);
+	}
+	return at + 4u + kept;
 }
 
 /*
@@ -262,6 +344,27 @@ bt_wcn7850_h4_classify(const uint8_t *buf, unsigned have, unsigned max_pkt, unsi
 			return 0;
 		}
 		total = 5u + (bt_wcn7850_le16(buf + 3) & 0x3fffu);
+		if (total > max_pkt) {
+			*pkt_len = 1u;
+			*is_drop = true;
+			return -1;
+		}
+		if (have < total) {
+			return 0;
+		}
+		*pkt_len = total;
+		return 1;
+	}
+	if (type == BT_WCN7850_H4_PERI_EVT) {
+		if (have < 4u) {
+			return 0;
+		}
+		if (buf[1] != 0x00u) {
+			*pkt_len = 1u;
+			*is_drop = true;
+			return -1;
+		}
+		total = 4u + (unsigned)buf[3];
 		if (total > max_pkt) {
 			*pkt_len = 1u;
 			*is_drop = true;

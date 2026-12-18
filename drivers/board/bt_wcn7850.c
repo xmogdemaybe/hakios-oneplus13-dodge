@@ -65,6 +65,7 @@ extern void gic_v3_spi_unmask(uint32_t intid);
 #define PIN_FIRST               24u
 #define PIN_COUNT               4u
 #define PIN_FUNC1               (1u << 2)
+#define PIN_PULL_DOWN           1u
 #define PIN_PULL_UP             3u
 #define PIN_EGPIO               (1u << 11)
 #define PIN_EGPIO_OURS          (1u << 12)
@@ -99,6 +100,8 @@ extern void gic_v3_spi_unmask(uint32_t intid);
 #define SE_UART_TX_PARITY       0x2a4u
 #define SE_UART_RX_PARITY       0x2a8u
 #define SE_UART_MANUAL_RFR      0x2acu
+#define SE_MANUAL_RFR_EN        (1u << 31)
+#define SE_RFR_NOT_READY        (1u << 1)
 #define SE_GENI_M_CMD0          0x600u
 #define SE_GENI_M_CMD_CTRL      0x604u
 #define SE_GENI_M_IRQ_STATUS    0x610u
@@ -148,7 +151,6 @@ static int rx_event;
 
 static uint8_t rx_buf[16392];
 static uint32_t rx_len;
-static bool discard_rx;
 static uint8_t nvm_buf[16384];
 
 static inline uint32_t
@@ -346,10 +348,21 @@ se14_set_clock(uint32_t baud)
 		return true;
 	}
 	{
-		uint32_t m = baud == 3000000u ? 4u : 384u;
-		uint32_t n = baud == 3000000u ? 25u : 15625u;
-		uint32_t d = baud == 3000000u ? 2u * (n - m) : n;
+		uint32_t m, n, d;
 
+		if (baud == 8000000u) {
+			/* 300 MHz * 32 / 75 = 128.0 MHz = 8,000,000 * 16 */
+			m = 32u; n = 75u; d = n;
+		} else if (baud == 3200000u) {
+			/* 300 MHz * 64 / 375 = 51.2 MHz = 3,200,000 * 16 */
+			m = 64u; n = 375u; d = n;
+		} else if (baud == 3000000u) {
+			/* 300 MHz * 4 / 25 = 48.0 MHz = 3,000,000 * 16 */
+			m = 4u; n = 25u; d = n;
+		} else {
+			/* 300 MHz * 384 / 15625 = 7.3728 MHz = 115,200 * 64 */
+			m = 384u; n = 15625u; d = n;
+		}
 		if (d < m) {
 			d = m;
 		} else if (d > 2u * (n - m)) {
@@ -391,8 +404,9 @@ se14_stop_cmd(uint32_t ctrl, uint32_t active)
 static void
 se14_pins(bool probe_only)
 {
+	/* Match dodge.dtb qupv3_se14_4uart_pins: CTS none, RFR pull-down, TX pull-up, RX none */
 	static const uint32_t cfg[PIN_COUNT] = {
-		PIN_FUNC1, PIN_FUNC1, PIN_FUNC1 | PIN_PULL_UP, PIN_FUNC1 | PIN_PULL_UP,
+		PIN_FUNC1, PIN_FUNC1 | PIN_PULL_DOWN, PIN_FUNC1 | PIN_PULL_UP, PIN_FUNC1,
 	};
 	uint32_t before[PIN_COUNT];
 
@@ -556,6 +570,49 @@ se14_config(uint32_t baud, uint32_t oversampling)
 	return true;
 }
 
+/* Switch baud rate on an already-configured SE14 without SE_GENI_FORCE_DEFAULT (avoids TX/RTS glitch). */
+static bool
+se14_switch_baud(uint32_t baud)
+{
+	uint32_t divider;
+	uint8_t stale[32];
+	uint32_t stale_n = 0;
+
+	se14_stop_cmd(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
+	se14_stop_cmd(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
+	for (uint32_t w = 0; w < 64u && (mmio_rd(se + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu) != 0; w++) {
+		uint32_t word = mmio_rd(se + SE_GENI_RX_FIFO);
+
+		for (uint32_t k = 0; k < 4u && stale_n < sizeof(stale); k++) {
+			stale[stale_n++] = (uint8_t)(word >> (8u * k));
+		}
+	}
+	if (stale_n > 0) {
+		bt_hex("rx before baud switch", stale, stale_n);
+	}
+	if (rx_len > 0) {
+		bt_hex("sw rx_buf before baud switch", rx_buf, rx_len > 32u ? 32u : rx_len);
+	}
+	if (!se14_set_clock(baud)) {
+		mmio_wr(se + SE_UART_MANUAL_RFR, 0);
+		return false;
+	}
+	divider = se_hz / (baud * 16u);
+	if (divider == 0 || divider > 0xfffu || se_hz % (baud * 16u) != 0) {
+		mmio_wr(se + SE_UART_MANUAL_RFR, 0);
+		return false;
+	}
+	mmio_wr(se + SE_GENI_CLK_SEL, se_clock_select);
+	mmio_wr(se + SE_GENI_M_CLK_CFG, (divider << 4) | 1u);
+	mmio_wr(se + SE_GENI_S_CLK_CFG, (divider << 4) | 1u);
+	mmio_wr(se + SE_GENI_S_CMD0, UART_START_READ << OPCODE_SHIFT);
+	mmio_wr(se + SE_UART_MANUAL_RFR, 0);
+	rx_len = 0;
+	current_baud = baud;
+	say("bt: uart: switched to %u baud (div=%u of %u Hz)\n", baud, divider, se_hz);
+	return true;
+}
+
 static uint32_t
 se14_rx_poll(void)
 {
@@ -629,11 +686,7 @@ se14_write(const uint8_t *data, uint32_t length)
 				se14_stop_cmd(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
 				return false;
 			}
-			if (discard_rx) {
-				(void)se14_rx_drain();
-			} else {
-				(void)se14_rx_poll();
-			}
+			(void)se14_rx_poll();
 			sleep_us(50);
 		}
 		for (uint32_t k = 0; k < 4u && i + k < length; k++) {
@@ -654,11 +707,7 @@ se14_write(const uint8_t *data, uint32_t length)
 		if (leaving) {
 			return false;
 		}
-		if (discard_rx) {
-			(void)se14_rx_drain();
-		} else {
-			(void)se14_rx_poll();
-		}
+		(void)se14_rx_poll();
 		sleep_us(50);
 	}
 	say("bt: uart: TX of %u bytes timed out\n", length);
@@ -825,6 +874,47 @@ hci_wait_event(uint8_t *ev, uint32_t max, uint32_t wait_ms)
 }
 
 static uint32_t
+peri_wait_event(uint8_t *ev, uint32_t max, uint32_t wait_ms)
+{
+	uint64_t deadline = now_us() + (uint64_t)wait_ms * 1000u;
+
+	while (!leaving) {
+		unsigned plen = 0;
+		bool drop = false, wake_ack = false;
+
+		(void)se14_rx_poll();
+		while (rx_len > 0) {
+			int rc = bt_wcn7850_h4_classify(rx_buf, rx_len, sizeof(rx_buf), &plen, &drop, &wake_ack);
+
+			if (rc == 0) {
+				break;
+			}
+			if (wake_ack) {
+				uint8_t ack = BT_WCN7850_IBS_WAKE_ACK;
+
+				(void)se14_write(&ack, 1u);
+			}
+			if (drop || rx_buf[0] != BT_WCN7850_H4_PERI_EVT) {
+				se14_rx_take(plen);
+				continue;
+			}
+			{
+				uint32_t keep = plen < max ? plen : max;
+
+				memcpy(ev, rx_buf, keep);
+				se14_rx_take(plen);
+				return keep;
+			}
+		}
+		if (now_us() >= deadline) {
+			return 0;
+		}
+		sleep_us(100);
+	}
+	return 0;
+}
+
+static uint32_t
 hci_cmd(uint16_t op, const uint8_t *param, uint32_t n, uint8_t *ev, uint32_t max, uint32_t wait_ms)
 {
 	if (!hci_send_cmd(op, param, n)) {
@@ -836,10 +926,15 @@ hci_cmd(uint16_t op, const uint8_t *param, uint32_t n, uint8_t *ev, uint32_t max
 		if (got == 0) {
 			return 0;
 		}
-		if ((ev[1] == BT_WCN7850_EV_CC && got >= 6u && (ev[4] | (ev[5] << 8)) == op) ||
-		    (ev[1] == BT_WCN7850_EV_CS && got >= 7u && (ev[5] | (ev[6] << 8)) == op)) {
+		if (ev[1] == BT_WCN7850_EV_CC && got >= 6u && (ev[4] | (ev[5] << 8)) == op) {
+			if (op != BT_WCN7850_OP_EDL || n < 1u || param == NULL ||
+			    (got >= 8u && ev[7] == param[0])) {
+				return got;
+			}
+		} else if (ev[1] == BT_WCN7850_EV_CS && got >= 7u && (ev[5] | (ev[6] << 8)) == op) {
 			return got;
 		}
+		bt_hex("hci unexpected evt", ev, got > 16u ? 16u : got);
 	}
 	return 0;
 }
@@ -859,42 +954,116 @@ darwin_bt_mac(uint8_t mac[6])
 	return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0;
 }
 
-static bool
-switch_baud_3m(void)
+static uint8_t
+wcn7850_baud_code(uint32_t baud)
 {
-	uint8_t code = BT_WCN7850_BAUD_3000000, req = BT_WCN7850_EDL_VERSION;
-	uint8_t ev[64];
+	if (baud == 8000000u) {
+		return BT_WCN7850_BAUD_8000000;
+	}
+	if (baud == 3200000u) {
+		return BT_WCN7850_BAUD_3200000;
+	}
+	return BT_WCN7850_BAUD_3000000;
+}
+
+static bool
+speed_up_peri(uint32_t baud)
+{
+	static const uint8_t pver[7] = { BT_WCN7850_H4_PERI_CMD, 0x00, 0xf0, 0xff, 0x02, 0x05, 0x00 };
+	uint8_t code = wcn7850_baud_code(baud);
+	uint8_t pbaud[7] = { BT_WCN7850_H4_PERI_CMD, 0x00, 0xf1, 0xff, 0x02, 0x02, code };
+	uint8_t req = BT_WCN7850_EDL_VERSION, ev[64];
+	struct bt_wcn7850_ver check;
+	uint32_t pn, rn, vn;
+	bool peri_ok = false;
+
+	if (se14_write(pver, sizeof(pver))) {
+		pn = peri_wait_event(ev, sizeof(ev), 500u);
+		if (pn > 0) {
+			bt_hex("peri ver rsp", ev, pn);
+		} else {
+			say("bt: peri ver rsp: rx=0\n");
+		}
+	} else {
+		say("bt: peri ver req write failed\n");
+	}
+	mmio_wr(se + SE_UART_MANUAL_RFR, SE_MANUAL_RFR_EN | SE_RFR_NOT_READY);
+	if (!se14_write(pbaud, sizeof(pbaud))) {
+		mmio_wr(se + SE_UART_MANUAL_RFR, 0);
+		return false;
+	}
+	sleep_ms(20);
+	if (!se14_switch_baud(baud)) {
+		return false;
+	}
+	rn = peri_wait_event(ev, sizeof(ev), 1000u);
+	if (rn > 0) {
+		bt_hex("peri baud rsp", ev, rn);
+		peri_ok = (rn >= 11u && ev[0] == BT_WCN7850_H4_PERI_EVT && ev[2] == 0xffu && ev[5] == 0x01u &&
+		    (ev[7] | (ev[8] << 8)) == 0xfff1u && ev[10] == 0x02u && ev[9] == 0x01u);
+	} else {
+		say("bt: peri baud rsp: rx=0\n");
+	}
+	if (!peri_ok) {
+		say("bt: peri baud rsp unexpected or missing (rx=%u)\n", rn);
+	}
+	vn = hci_cmd(BT_WCN7850_OP_EDL, &req, 1u, ev, sizeof(ev), 1000u);
+	if (bt_wcn7850_parse_version(ev, vn, &check)) {
+		say("bt: Brahma verified at %u baud via Peri\n", baud);
+		return true;
+	}
+	say("bt: Brahma did not answer EDL_VERSION at %u baud after Peri (peri_ok=%u); reverting to 115200\n",
+	    baud, peri_ok ? 1u : 0u);
+	(void)se14_switch_baud(115200u);
+	sleep_ms(20);
+	(void)se14_rx_poll();
+	if (rx_len > 0) {
+		bt_hex("rx after Peri 115200 revert", rx_buf, rx_len > 32u ? 32u : rx_len);
+		rx_len = 0;
+	}
+	return false;
+}
+
+static bool
+speed_up_rom(uint32_t baud)
+{
+	uint8_t code = wcn7850_baud_code(baud);
+	uint8_t req = BT_WCN7850_EDL_VERSION, ev[64];
 	struct bt_wcn7850_ver check;
 
-	/* Hold RFR high (not ready) before 0xFC48 so WCN7850 buffers its reply until we switch to 3 Mbaud */
-	mmio_wr(se + SE_UART_MANUAL_RFR, (1u << 31) | (1u << 1));
+	mmio_wr(se + SE_UART_MANUAL_RFR, SE_MANUAL_RFR_EN | SE_RFR_NOT_READY);
 	if (!hci_send_cmd(BT_WCN7850_OP_BAUD, &code, 1u)) {
 		mmio_wr(se + SE_UART_MANUAL_RFR, 0);
 		return false;
 	}
 	sleep_ms(10);
-	se14_stop_cmd(SE_GENI_M_CMD_CTRL, GENI_M_ACTIVE);
-	se14_stop_cmd(SE_GENI_S_CMD_CTRL, GENI_S_ACTIVE);
-	if (!se14_set_clock(3000000u) || !se14_config(3000000u, 16u)) {
-		mmio_wr(se + SE_UART_MANUAL_RFR, 0);
+	if (!se14_switch_baud(baud)) {
 		return false;
 	}
 	sleep_ms(10);
 	{
 		uint32_t n = hci_cmd(BT_WCN7850_OP_EDL, &req, 1u, ev, sizeof(ev), 1000u);
 
-		if (!bt_wcn7850_parse_version(ev, n, &check)) {
-			say("bt: WCN7850 did not answer EDL_VERSION at 3000000 baud\n");
-			return false;
+		if (bt_wcn7850_parse_version(ev, n, &check)) {
+			say("bt: ROM verified at %u baud (rom_ver %02x)\n", baud, check.rom_ver);
+			return true;
 		}
 	}
-	return true;
+	say("bt: ROM did not answer EDL_VERSION at %u baud; reverting to 115200\n", baud);
+	(void)se14_switch_baud(115200u);
+	sleep_ms(20);
+	(void)se14_rx_poll();
+	if (rx_len > 0) {
+		bt_hex("rx after 115200 revert", rx_buf, rx_len > 32u ? 32u : rx_len);
+		rx_len = 0;
+	}
+	return false;
 }
 
 static bool
 download_file(const char *name, const uint8_t *data, uint32_t size, bool is_nvm)
 {
-	uint32_t mode = 0, sent = 0, pieces = 0;
+	uint32_t mode = 0, sent = 0, pieces = 0, early_logs = 0;
 	uint8_t cmd[2 + BT_WCN7850_EDL_SEG_MAX], ev[64];
 
 	if (data == NULL || size < 16u || size > (1u << 20)) {
@@ -920,22 +1089,20 @@ download_file(const char *name, const uint8_t *data, uint32_t size, bool is_nvm)
 		cmd[1] = (uint8_t)piece;
 		memcpy(cmd + 2, data + sent, piece);
 		if (!need_ack) {
-			discard_rx = !is_last;
-			bool ok = hci_send_cmd(BT_WCN7850_OP_EDL, cmd, 2u + piece);
-			discard_rx = false;
-
-			if (!ok) {
+			if (!hci_send_cmd(BT_WCN7850_OP_EDL, cmd, 2u + piece)) {
 				say("bt: %s: piece %u send failed\n", name, pieces);
 				return false;
 			}
 			if (!is_last) {
-				for (int w = 0; w < 60; w++) {
-					if (se14_rx_drain() != 0) {
-						break;
+				(void)se14_rx_poll();
+				if (rx_len > 0) {
+					if (early_logs < 3u) {
+						say("bt: %s: early rx at piece %u (%u B)\n", name, pieces, rx_len);
+						bt_hex("early rx", rx_buf, rx_len > 32u ? 32u : rx_len);
+						early_logs++;
 					}
-					sleep_us(50);
+					rx_len = 0;
 				}
-				(void)se14_rx_drain();
 			}
 		} else {
 			uint32_t n = hci_cmd(BT_WCN7850_OP_EDL, cmd, 2u + piece, ev, sizeof(ev), 2000u);
@@ -953,10 +1120,45 @@ download_file(const char *name, const uint8_t *data, uint32_t size, bool is_nvm)
 		pieces++;
 	}
 	if (!is_nvm && mode != 0) {
-		uint32_t got = hci_wait_event(ev, sizeof(ev), 1000u);
+		uint64_t deadline = now_us() + 2000ULL * 1000u;
+		bool patch_ok = false;
 
-		if (got > 0) {
+		for (int i = 0; i < 16; i++) {
+			uint64_t now = now_us();
+			uint32_t rem_ms, got;
+
+			if (now >= deadline) {
+				break;
+			}
+			rem_ms = (uint32_t)((deadline - now + 999u) / 1000u);
+			got = hci_wait_event(ev, sizeof(ev), rem_ms);
+			if (got == 0) {
+				break;
+			}
 			bt_hex("patch final event", ev, got);
+			if (ev[1] == BT_WCN7850_EV_CC && got >= 8u &&
+			    (ev[4] | (ev[5] << 8)) == BT_WCN7850_OP_EDL &&
+			    ev[7] == BT_WCN7850_EDL_TLV) {
+				if (ev[6] != 0) {
+					say("bt: %s: rampatch rejected (status %#x)\n", name, ev[6]);
+					return false;
+				}
+				patch_ok = true;
+				break;
+			}
+			if (ev[1] == 0xffu && got >= 6u && ev[3] == 0x00u &&
+			    ev[4] == BT_WCN7850_EDL_TLV) {
+				if (ev[5] != 0) {
+					say("bt: %s: rampatch rejected (vendor status %#x)\n", name, ev[5]);
+					return false;
+				}
+				patch_ok = true;
+				break;
+			}
+		}
+		if (!patch_ok) {
+			say("bt: %s: rampatch final status timeout\n", name);
+			return false;
 		}
 	}
 	say("bt: %s: taken (%u pieces)\n", name, pieces);
@@ -964,7 +1166,85 @@ download_file(const char *name, const uint8_t *data, uint32_t size, bool is_nvm)
 }
 
 static bool
-download_firmware(const struct bt_wcn7850_ver *v)
+log_ascii_build(const uint8_t *src, uint32_t len)
+{
+	char out[128];
+	uint32_t n = 0;
+
+	for (uint32_t i = 0; i < len && n + 1u < sizeof(out); i++) {
+		if (src[i] == 0) {
+			break;
+		}
+		if (src[i] >= 0x20u && src[i] < 0x7fu) {
+			out[n++] = (char)src[i];
+		}
+	}
+	out[n] = 0;
+	if (n == 0) {
+		return false;
+	}
+	say("bt: fw build: %s\n", out);
+	return true;
+}
+
+static void
+query_fw_build_info(void)
+{
+	uint8_t req = BT_WCN7850_EDL_BUILD, bev[260];
+	bool got_ascii = false;
+
+	if (!hci_send_cmd(BT_WCN7850_OP_EDL, &req, 1u)) {
+		return;
+	}
+	for (int i = 0; i < 4; i++) {
+		uint32_t bn = hci_wait_event(bev, sizeof(bev), i == 0 ? 500u : 100u);
+
+		if (bn == 0) {
+			break;
+		}
+		if (bev[1] == BT_WCN7850_EV_CC && bn >= 8u &&
+		    bt_wcn7850_le16(bev + 4) == BT_WCN7850_OP_EDL) {
+			if (bev[6] == 0 && bev[7] == BT_WCN7850_EDL_BUILD && bn > 9u) {
+				uint32_t slen = (bev[8] > 0 && 9u + bev[8] <= bn) ? bev[8] : (bn - 9u);
+
+				got_ascii = log_ascii_build(bev + 9, slen);
+				if (!got_ascii) {
+					bt_hex("fw build raw", bev, bn);
+				}
+				break;
+			}
+			if (bev[6] != 0) {
+				bt_hex("fw build reply", bev, bn);
+				break;
+			}
+			continue;
+		}
+		if (bev[1] == BT_WCN7850_EV_CS && bn >= 7u &&
+		    bt_wcn7850_le16(bev + 5) == BT_WCN7850_OP_EDL) {
+			if (bev[3] != 0) {
+				bt_hex("fw build status", bev, bn);
+				break;
+			}
+			continue;
+		}
+		if (bev[1] == 0xffu && bn >= 7u && bev[3] == 0 && bev[4] == BT_WCN7850_EDL_BUILD) {
+			uint32_t slen = (bev[5] > 0 && 6u + bev[5] <= bn) ? bev[5] : (bn - 6u);
+
+			got_ascii = log_ascii_build(bev + 6, slen);
+			if (!got_ascii) {
+				bt_hex("fw build vendor raw", bev, bn);
+			}
+			break;
+		}
+		bt_hex("fw build evt", bev, bn);
+	}
+	if (!got_ascii) {
+		say("bt: fw build: no ASCII build string\n");
+	}
+}
+
+static bool
+download_firmware(const struct bt_wcn7850_ver *v, uint32_t oper_baud)
 {
 	char patch_name[32], nvm_names[3][32];
 	uint64_t size64 = 0;
@@ -974,7 +1254,21 @@ download_firmware(const struct bt_wcn7850_ver *v)
 	uint8_t mac[6], req = BT_WCN7850_EDL_BOARD_ID, ev[64];
 	bool has_mac;
 
-	snprintf(patch_name, sizeof(patch_name), "hmtbtfw%02x.tlv", v->rom_ver);
+	/* WCN7850 requires EDL_PATCH_CONFIG_CMD (0x28) before rampatch download (Linux btqca.c) */
+	{
+		static const uint8_t cfg[5] = { BT_WCN7850_EDL_CFG, 0x01, 0x00, 0x00, 0x00 };
+		uint32_t cn = hci_cmd(BT_WCN7850_OP_EDL, cfg, sizeof(cfg), ev, sizeof(ev), 1000u);
+
+		if (cn >= 8u && ev[1] == BT_WCN7850_EV_CC && ev[6] == 0 && ev[7] == BT_WCN7850_EDL_CFG) {
+			say("bt: EDL_PATCH_CONFIG ok\n");
+		} else {
+			say("bt: EDL_PATCH_CONFIG reply (rx=%u)\n", cn);
+			if (cn > 0) {
+				bt_hex("patch config reply", ev, cn);
+			}
+		}
+	}
+	bt_wcn7850_patch_name(v->product, v->rom_ver, patch_name, sizeof(patch_name));
 	data = hakios_image_file("fw", patch_name, &size64, NULL);
 	if (data == NULL || size64 > (1u << 20) || !download_file(patch_name, data, (uint32_t)size64, false)) {
 		say("bt: rampatch %s failed\n", patch_name);
@@ -992,7 +1286,7 @@ download_firmware(const struct bt_wcn7850_ver *v)
 	}
 	(void)PE_parse_boot_argn("bt_nvm", &do_nvm, sizeof(do_nvm));
 	if (do_nvm != 0) {
-		unsigned count = bt_wcn7850_nvm_names(v->rom_ver, board_id, nvm_names);
+		unsigned count = bt_wcn7850_nvm_names(v->product, v->rom_ver, board_id, nvm_names);
 		const char *picked = NULL;
 
 		for (unsigned i = 0; i < count; i++) {
@@ -1008,15 +1302,17 @@ download_firmware(const struct bt_wcn7850_ver *v)
 		}
 		memcpy(nvm_buf, data, (size_t)size64);
 		has_mac = darwin_bt_mac(mac);
-		if (!bt_wcn7850_nvm_patch(nvm_buf, (uint32_t)size64, current_baud, mac, has_mac)) {
+		if (!bt_wcn7850_nvm_patch(nvm_buf, (uint32_t)size64, v->product, oper_baud, mac, has_mac)) {
 			say("bt: NVM %s patch failed (missing tag 17 or bad baud)\n", picked);
 			return false;
 		}
-		if (PE_parse_boot_argn("bt_nvm_max", &cap, sizeof(cap)) && cap >= BT_WCN7850_EDL_SEG_MAX && cap < size64) {
-			size64 = (cap / BT_WCN7850_EDL_SEG_MAX) * BT_WCN7850_EDL_SEG_MAX;
-		} else if (v->rom_ver == 0x20u && size64 > 9477u && strcmp(picked, "hmtnv20.bin") == 0) {
-			/* WCN7850 peach_v2 rejects piece 39 (tail after 39*243 = 9477 B) with status 0x06 */
-			size64 = 9477u;
+		if (PE_parse_boot_argn("bt_nvm_max", &cap, sizeof(cap)) && cap >= 16u && cap < size64) {
+			uint32_t trimmed = bt_wcn7850_nvm_truncate(nvm_buf, (uint32_t)size64, cap);
+
+			if (trimmed != 0) {
+				say("bt: %s: trimmed to %u B (bt_nvm_max=%u, tlv_len updated)\n", picked, trimmed, cap);
+				size64 = trimmed;
+			}
 		}
 		if (!download_file(picked, nvm_buf, (uint32_t)size64, true)) {
 			return false;
@@ -1025,17 +1321,98 @@ download_firmware(const struct bt_wcn7850_ver *v)
 	/* Disable SoC debug logging (0xfc17) and reset into patched firmware */
 	{
 		static const uint8_t log_off[2] = { 0x14, 0x00 };
-		uint8_t ev[64];
 
 		(void)hci_cmd(BT_WCN7850_OP_LOG, log_off, sizeof(log_off), ev, sizeof(ev), 500u);
 		{
 			uint32_t rn = hci_cmd(BT_WCN7850_OP_RESET, NULL, 0, ev, sizeof(ev), 2000u);
 
 			if (rn < 7u || ev[1] != BT_WCN7850_EV_CC || ev[6] != 0) {
-				say("bt: HCI_Reset after firmware failed (rx=%u)\n", rn);
-				return false;
+				if (oper_baud != current_baud) {
+					say("bt: HCI_Reset no reply at %u (rx=%u), probing %u baud\n",
+					    current_baud, rn, oper_baud);
+				} else {
+					say("bt: HCI_Reset after firmware failed (rx=%u)\n", rn);
+					return false;
+				}
 			}
 		}
+		if (oper_baud != current_baud) {
+			uint32_t vn;
+			bool active_at_oper = false;
+
+			sleep_ms(50);
+			if (se14_switch_baud(oper_baud)) {
+				sleep_ms(20);
+				vn = hci_cmd(BT_WCN7850_OP_READ_VER, NULL, 0, ev, sizeof(ev), 1000u);
+				if (vn >= 7u && ev[1] == BT_WCN7850_EV_CC && ev[6] == 0) {
+					say("bt: controller active at %u baud after HCI_Reset\n", oper_baud);
+					active_at_oper = true;
+				} else {
+					say("bt: no Read_Local_Version at %u baud (rx=%u); reverting to 115200\n",
+					    oper_baud, vn);
+					(void)se14_switch_baud(115200u);
+				}
+			}
+			if (!active_at_oper) {
+				vn = hci_cmd(BT_WCN7850_OP_READ_VER, NULL, 0, ev, sizeof(ev), 1000u);
+				if (vn < 7u || ev[1] != BT_WCN7850_EV_CC || ev[6] != 0) {
+					say("bt: controller unresponsive at 115200 after revert (rx=%u)\n", vn);
+					return false;
+				}
+				say("bt: controller confirmed at 115200 baud; trying 0xFC48 for %u baud\n", oper_baud);
+				{
+					uint8_t code = wcn7850_baud_code(oper_baud);
+
+					mmio_wr(se + SE_UART_MANUAL_RFR, SE_MANUAL_RFR_EN | SE_RFR_NOT_READY);
+					if (hci_send_cmd(BT_WCN7850_OP_BAUD, &code, 1u)) {
+						sleep_ms(10);
+						if (se14_switch_baud(oper_baud)) {
+							sleep_ms(20);
+							vn = hci_cmd(BT_WCN7850_OP_READ_VER, NULL, 0, ev,
+							    sizeof(ev), 1000u);
+							if (vn >= 7u && ev[1] == BT_WCN7850_EV_CC && ev[6] == 0) {
+								say("bt: RAM firmware switched to %u baud via 0xFC48\n",
+								    oper_baud);
+								active_at_oper = true;
+							} else {
+								say("bt: RAM 0xFC48 no reply at %u baud (rx=%u); reverting to 115200\n",
+								    oper_baud, vn);
+								(void)se14_switch_baud(115200u);
+							}
+						} else {
+							mmio_wr(se + SE_UART_MANUAL_RFR, 0);
+						}
+					} else {
+						mmio_wr(se + SE_UART_MANUAL_RFR, 0);
+					}
+					if (!active_at_oper) {
+						sleep_ms(20);
+						vn = hci_cmd(BT_WCN7850_OP_READ_VER, NULL, 0, ev, sizeof(ev), 1000u);
+						if (vn >= 7u && ev[1] == BT_WCN7850_EV_CC && ev[6] == 0) {
+							say("bt: controller confirmed at 115200 baud after 0xFC48 fallback\n");
+						} else {
+							say("bt: controller Read_Local_Version after 0xFC48 fallback (rx=%u)\n",
+							    vn);
+						}
+					}
+				}
+			}
+		}
+	}
+	{
+		uint32_t vn = hci_cmd(BT_WCN7850_OP_READ_VER, NULL, 0, ev, sizeof(ev), 1000u);
+
+		if (vn >= 15u && ev[1] == BT_WCN7850_EV_CC && ev[6] == 0) {
+			say("bt: local version: hci_ver=%#x hci_rev=%#x lmp_ver=%#x mfg=%#x lmp_subver=%#x (baud %u)\n",
+			    ev[7], bt_wcn7850_le16(ev + 8), ev[10], bt_wcn7850_le16(ev + 11),
+			    bt_wcn7850_le16(ev + 13), current_baud);
+		} else {
+			say("bt: Read_Local_Version reply (rx=%u)\n", vn);
+			if (vn > 0) {
+				bt_hex("local version reply", ev, vn);
+			}
+		}
+		query_fw_build_info();
 	}
 	return true;
 }
@@ -1079,6 +1456,8 @@ wcn7850_thread(__unused void *param, __unused wait_result_t result)
 		board_bt_set_state(0);
 		thread_terminate(current_thread());
 	}
+	(void)bt_en_set(false);
+	sleep_ms(50);
 	if (!bt_en_set(true)) {
 		goto failed;
 	}
@@ -1114,20 +1493,19 @@ wcn7850_thread(__unused void *param, __unused wait_result_t result)
 
 	(void)PE_parse_boot_argn("bt_fw", &fw, sizeof(fw));
 	(void)PE_parse_boot_argn("bt_baud", &want_baud, sizeof(want_baud));
-	if (want_baud != 115200u && want_baud != 3000000u) {
+	if (want_baud != 115200u && want_baud != 3000000u && want_baud != 3200000u && want_baud != 8000000u) {
 		say("bt: unsupported bt_baud=%u, staying at 115200\n", want_baud);
 		want_baud = 115200u;
 	}
-	if (want_baud == 3000000u && fw == 0) {
-		say("bt: bt_baud=3000000 ignored with bt_fw=0 (ROM resets to 115200)\n");
-		want_baud = 115200u;
-	}
-	if (want_baud == 3000000u && !switch_baud_3m()) {
-		say("bt: 3 Mbaud switch failed, aborting\n");
-		goto failed;
+	if (want_baud != 115200u && fw != 0) {
+		if (ver.product == BT_WCN7850_PROD_BRAHMA) {
+			(void)speed_up_peri(want_baud);
+		} else {
+			(void)speed_up_rom(want_baud);
+		}
 	}
 	if (fw != 0) {
-		if (!download_firmware(&ver)) {
+		if (!download_firmware(&ver, want_baud)) {
 			goto failed;
 		}
 	} else {
