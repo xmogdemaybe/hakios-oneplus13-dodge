@@ -1524,6 +1524,9 @@ rw_bisect_within(void)
 	/* a copy of a surface the GPU could not take (newTextureWithDescriptor:iosurface:plane:): the surface, and
 	 * what is needed to copy it again while its owner is still drawing into it */
 	IOSurfaceRef _copiedFrom;
+	uint8_t _ycbcr;            /* 0 = ordinary, 1 = BT.601, 2 = BT.709 */
+	NSUInteger _ycbcrFormat;   /* 500 or 540 */
+	BOOL _ycbcrFull;           /* YES when surface format is not '420v' */
 	/* ... or of part of a buffer (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]) */
 	id _copiedFromBuffer;
 	NSUInteger _bufferOffset, _bufferRow;
@@ -3732,25 +3735,64 @@ static NSData *rw_function_air(id function);
 				return cached;
 			}
 
+			BOOL isYCbCr = ([d pixelFormat] == 500 || [d pixelFormat] == 540) &&
+				       IOSurfaceGetPlaneCount((IOSurfaceRef)s) == 2 &&
+				       IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 0) == 1 &&
+				       IOSurfaceGetBytesPerElementOfPlane((IOSurfaceRef)s, 1) == 2;
 			id copy = nil;
-			struct rw_block blk;
-			if (rw_format_block([d pixelFormat], &blk) && blk.width == 1 && wantUsage != 0 &&
-			    (wantUsage & (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) !=
-				(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) {
+			if (isYCbCr) {
 				MTLTextureDescriptor *dc = [[d copy] autorelease];
-				[dc setUsage:wantUsage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget];
+				[dc setPixelFormat:70 /* MTLPixelFormatRGBA8Unorm */];
+				[dc setUsage:MTLTextureUsageShaderRead];
 				copy = [self newTextureWithDescriptor:dc];
-			}
-			if (copy == nil) {
-				copy = [self newTextureWithDescriptor:d];
+			} else {
+				struct rw_block blk;
+				if (rw_format_block([d pixelFormat], &blk) && blk.width == 1 && wantUsage != 0 &&
+				    (wantUsage & (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) !=
+					(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget)) {
+					MTLTextureDescriptor *dc = [[d copy] autorelease];
+					[dc setUsage:wantUsage | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget];
+					copy = [self newTextureWithDescriptor:dc];
+				}
+				if (copy == nil) {
+					copy = [self newTextureWithDescriptor:d];
+				}
 			}
 			if (copy != nil && [copy isKindOfClass:[HakiosMetalTexture class]]) {
-				const void *base = IOSurfaceGetBaseAddress((IOSurfaceRef)s);
-				size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
+				HakiosMetalTexture *t = (HakiosMetalTexture *)copy;
+				BOOL valid;
+
+				if (isYCbCr) {
+					CFTypeRef matrix = IOSurfaceCopyValue((IOSurfaceRef)s,
+									      CFSTR("IOSurfaceYCbCrMatrix"));
+
+					t->_shape.pixel_format = (unsigned)[d pixelFormat];
+					t->_ycbcr = 1;
+					if (matrix != NULL) {
+						if (CFGetTypeID(matrix) == CFStringGetTypeID() &&
+						    CFStringFind((CFStringRef)matrix, CFSTR("709"), 0).location !=
+							kCFNotFound) {
+							t->_ycbcr = 2;
+						}
+						CFRelease(matrix);
+					}
+					t->_ycbcrFormat = [d pixelFormat];
+					t->_ycbcrFull = IOSurfaceGetPixelFormat((IOSurfaceRef)s) != 0x34323076u;
+				}
 
 				/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
-				[(HakiosMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s];
-				if (base != NULL && row != 0) {
+				[t copyFromSurface:(IOSurfaceRef)s];
+				if (isYCbCr) {
+					valid = IOSurfaceGetBaseAddressOfPlane((IOSurfaceRef)s, 0) != NULL &&
+						IOSurfaceGetBaseAddressOfPlane((IOSurfaceRef)s, 1) != NULL &&
+						IOSurfaceGetBytesPerRowOfPlane((IOSurfaceRef)s, 0) != 0 &&
+						IOSurfaceGetBytesPerRowOfPlane((IOSurfaceRef)s, 1) != 0;
+				} else {
+					const void *base = IOSurfaceGetBaseAddress((IOSurfaceRef)s);
+					size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
+					valid = base != NULL && row != 0;
+				}
+				if (valid) {
 					if (_copiedSurfaceCache != nil) {
 						@synchronized(_copiedSurfaceCache) {
 							HakiosMetalTexture *race = [_copiedSurfaceCache objectForKey:key];
@@ -4472,9 +4514,130 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	return h;
 }
 
+static uint8_t
+rw_clamp8(float v)
+{
+	return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5f);
+}
+
+static uint64_t
+rw_plane_hash(const uint8_t *base, size_t row, size_t rows, size_t bytes)
+{
+	uint64_t h = 1469598103934665603ull;
+
+	if (base == NULL || rows == 0 || bytes == 0 || row == 0) {
+		return 0;
+	}
+	if (rows <= 65536 / bytes) {
+		for (size_t y = 0; y < rows; y++) {
+			const uint8_t *p = base + y * row;
+			size_t x = 0;
+
+			for (; x + 8 <= bytes; x += 8) {
+				uint64_t v;
+				memcpy(&v, p + x, sizeof(v));
+				h = (h ^ v) * 1099511628211ull;
+			}
+			for (; x < bytes; x++) {
+				h = (h ^ p[x]) * 1099511628211ull;
+			}
+		}
+		return h;
+	}
+	for (size_t y = 0; y < rows; y += 3) {
+		const uint8_t *p = base + y * row;
+
+		for (size_t x = 0; x + 8 <= bytes; x += 40) {
+			uint64_t v;
+			memcpy(&v, p + x, sizeof(v));
+			h = (h ^ v) * 1099511628211ull;
+		}
+	}
+	return h;
+}
+
 - (void)copyFromSurface:(IOSurfaceRef)surface
 {
 	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
+	if (_ycbcr != 0) {
+		const uint8_t *luma = IOSurfaceGetBaseAddressOfPlane(surface, 0);
+		const uint8_t *chroma = IOSurfaceGetBaseAddressOfPlane(surface, 1);
+		size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+		size_t chromaRow = IOSurfaceGetBytesPerRowOfPlane(surface, 1);
+		size_t lw = IOSurfaceGetWidthOfPlane(surface, 0);
+		size_t lh = IOSurfaceGetHeightOfPlane(surface, 0);
+		size_t cw = IOSurfaceGetWidthOfPlane(surface, 1);
+		size_t ch = IOSurfaceGetHeightOfPlane(surface, 1);
+		size_t width = MIN((size_t)_shape.width, lw);
+		size_t height = MIN((size_t)_shape.height, lh);
+		uint32_t seed = IOSurfaceGetSeed(surface);
+
+		if (luma != NULL && chroma != NULL && lumaRow != 0 && chromaRow != 0 &&
+		    width != 0 && height != 0 && cw != 0 && ch != 0 &&
+		    lumaRow >= width && chromaRow >= cw * 2 &&
+		    width <= SIZE_MAX / 4 / height) {
+			uint64_t h = rw_plane_hash(luma, lumaRow, height, width);
+
+			if (_copiedFrom != NULL && seed == _copiedSeed && h == _copiedHash) {
+				_copiedStable++;
+			} else {
+				uint8_t *rows = malloc(width * height * 4);
+
+				if (rows != NULL) {
+					const float kr = _ycbcr == 2 ? 0.2126f : 0.299f;
+					const float kb = _ycbcr == 2 ? 0.0722f : 0.114f;
+					const float kg = 1.0f - kr - kb;
+					const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f;
+					const float yo = _ycbcrFull ? 0.0f : 16.0f;
+					const float cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
+
+					for (size_t j = 0; j < height; j++) {
+						const uint8_t *yl = luma + j * lumaRow;
+						const uint8_t *cl = chroma + MIN(j / 2, ch - 1) * chromaRow;
+						uint8_t *out = rows + j * width * 4;
+
+						for (size_t i = 0; i < width; i++) {
+							const size_t c = MIN(i / 2, cw - 1) * 2;
+
+							if (_ycbcrFormat == 540) {
+								out[4 * i] = cl[c + 1];
+								out[4 * i + 1] = yl[i];
+								out[4 * i + 2] = cl[c];
+								out[4 * i + 3] = 255;
+								continue;
+							}
+							const float y = (yl[i] - yo) * ys;
+							const float cb = (cl[c] - 128.0f) * cs;
+							const float cr = (cl[c + 1] - 128.0f) * cs;
+							const float r = y + 2.0f * (1.0f - kr) * cr;
+							const float b = y + 2.0f * (1.0f - kb) * cb;
+							const float g = (y - kr * r - kb * b) / kg;
+
+							out[4 * i] = rw_clamp8(r);
+							out[4 * i + 1] = rw_clamp8(g);
+							out[4 * i + 2] = rw_clamp8(b);
+							out[4 * i + 3] = 255;
+						}
+					}
+					[self replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+						  withBytes:rows bytesPerRow:width * 4];
+					free(rows);
+					_copiedStable = 0;
+					_copiedHash = h;
+				}
+			}
+		}
+		if (locked) {
+			IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+		}
+		if (_copiedFrom == NULL) {
+			_copiedFrom = (IOSurfaceRef)CFRetain(surface);
+		}
+		_copiedAt = mach_absolute_time();
+		_copiedSeed = IOSurfaceGetSeed(surface);
+		_copiedSurfaceEpoch = rw_commit_epoch;
+		return;
+	}
 	const void *base = IOSurfaceGetBaseAddress(surface);
 	size_t row = IOSurfaceGetBytesPerRow(surface);
 	size_t width = MIN((size_t)_shape.width, IOSurfaceGetWidth(surface));
@@ -4563,7 +4726,7 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 		}
 		return;
 	}
-	if (_copiedFrom == NULL) {
+	if (_copiedFrom == NULL || _ycbcr != 0) {
 		return;
 	}
 	BOOL locked = IOSurfaceLock(_copiedFrom, 0, NULL) == kIOReturnSuccess;
@@ -4908,6 +5071,9 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		if (!isSubView) {
 			if (_copiedFrom != NULL) {
 				t->_copiedFrom = (IOSurfaceRef)CFRetain(_copiedFrom);
+				t->_ycbcr = _ycbcr;
+				t->_ycbcrFormat = _ycbcrFormat;
+				t->_ycbcrFull = _ycbcrFull;
 				t->_copiedHash = _copiedHash;
 				t->_copiedSeed = _copiedSeed;
 				t->_copiedAt = _copiedAt;
