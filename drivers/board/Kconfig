@@ -341,6 +341,16 @@ config BT_WCN6750
 	  board/bt_host.c, the board's "bluetooth-wcn6750", bt=). What ran on the phone; bt_uart.c takes the wiring from
 	  the board instead.
 
+config BT_WCN7850
+	bool "WCN7850 Bluetooth on SM8750 SE14 UART, and Darwin's side of it"
+	default y
+	select QCOM_TLMM
+	select QCOM_SPMI
+	help
+	  The WCN7850 on SM8750 QUP wrapper 2 serial engine 6 (SE14, 0x898000, GPIO24-27), BT_EN on PM8550VE GPIO3
+	  (SPMI 0x58a): given hmtbtfw/hmtnv firmware from fw/ and handed to bluetoothd (board/bt_wcn7850.c,
+	  board/bt_host.c, the board's "bluetooth-wcn7850", bt=).
+
 endmenu
 
 menu "The emulator (QEMU)"

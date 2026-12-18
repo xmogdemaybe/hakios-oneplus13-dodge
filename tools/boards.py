@@ -196,10 +196,10 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-aw88230': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-pmih010x': ('spmi',), 'slider-ak09970': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'battery-adsp': ('rpmh', 'ipc'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'wifi-wcn7850': ('smmu',),
-                 'mic-wcd938x': ('pins', 'lpass'), 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh')}
+                 'mic-wcd938x': ('pins', 'lpass'), 'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh'), 'bluetooth-wcn7850': ('pins', 'clocks', 'spmi')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
 STREAM_OF = {'speaker-aw88261': 'audio_stream', 'speaker-aw88230': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream'}
-WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
+WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'bluetooth-wcn7850', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
 FEATURE_BOOTARGS = {
@@ -233,6 +233,7 @@ FEATURE_BOOTARGS = {
     'mic-wcd938x': 'mic=N with adsp=1',
     'modem-sm7325': 'modem=1',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
+    'bluetooth-wcn7850': 'bt=-1 looks; bt=1 identifies WCN7850; bt=2 is Bluetooth for Darwin',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')

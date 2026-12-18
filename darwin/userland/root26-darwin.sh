@@ -261,6 +261,16 @@ if [ -n "${GPU_FW:-}" ] && [ -d "$GPU_FW" ]; then
 	PLAIN=(--plain fw)
 	echo "  GPU firmware ($GPU_FW): $(find "$GPU_FW" -maxdepth 1 -type f | wc -l) files"
 fi
+if [ -n "${BT_FW:-}" ] && [ -d "$BT_FW" ]; then
+	mkdir -p "$T/fw"
+	for p in "$BT_FW"/hmtbtfw* "$BT_FW"/hmtnv* "$BT_FW"/brhbtfw* "$BT_FW"/brhbtnv*; do
+		if [ -f "$p" ]; then
+			cp "$p" "$T/fw/"
+		fi
+	done
+	PLAIN=(--plain fw)
+	echo "  BT firmware ($BT_FW): $(find "$T/fw" -maxdepth 1 -type f \( -name 'hmtbtfw*' -o -name 'hmtnv*' -o -name 'brhbtfw*' -o -name 'brhbtnv*' \) | wc -l) files"
+fi
 # the audio server's output device (inj26.sh): arm64e, in place of 16.5's arm64 one, which the audio server cannot load;
 # the system image links /System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver to it (mkimage26.py)
 mkdir -p "$T/lib/HakiosAudio.driver"
