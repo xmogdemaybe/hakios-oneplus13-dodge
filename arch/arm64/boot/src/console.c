@@ -186,11 +186,19 @@ console_progress(uint64_t done, uint64_t total, uint64_t elapsed_ms)
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
 }
 
+static int log_truncated;
+
+static void
+log_reset(void)
+{
+	log_len = 0;
+	log_truncated = 0;
+}
+
 static void
 put_char(char c)
 {
 	static int line_start = 1;
-	static int log_truncated = 0;
 	char16 w[3] = { 0, 0, 0 };
 
 	if (log_len < sizeof(log_buf) - 1) {

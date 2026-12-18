@@ -44,6 +44,18 @@ wdt_pet(void)
 	}
 }
 
+static void
+wdt_pet_periodic(void)
+{
+	static uint64_t last_pet;
+	uint64_t now = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0);
+
+	if (now - last_pet >= freq) {
+		last_pet = now;
+		wdt_pet();
+	}
+}
+
 /* Change the time to the bite, and start counting again. The hypervisor takes 16 bits of milliseconds. */
 static void
 wdt_set_ms(uint64_t ms)

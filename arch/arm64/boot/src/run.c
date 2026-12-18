@@ -917,6 +917,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	/* --- the kernel came back ------------------------------------------- */
 	wdt_set_ms(WDT_BITE_MS);
+	host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+	if (wdt_armed) {
+		uint64_t ctl = 0, since = 0;
+		uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
+		print("watchdog: return status ret=%x ctl=%x since=%x\n", st, ctl, since);
+	}
+	usb_drain_events();
 	hc_take_back("the kernel came back");   /* before anything here touches the storage */
 	if (hc_known) {
 		flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,

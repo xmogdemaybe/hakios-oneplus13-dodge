@@ -97,16 +97,16 @@ usb_start(void)
 	return 1;
 }
 
+static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
+
 /*
  * Pump controller events until a transfer on `endpoint` finishes.
- * Returns the byte count, or -1 if the transfer was cancelled or the cable
- * state changed. Keeps the watchdog fed while idle.
+ * Returns the byte count, or -1 if the transfer was cancelled, timed out, or
+ * the cable state changed. Keeps the watchdog fed while idle.
  */
 static int64_t
-usb_wait(uint8_t endpoint)
+usb_wait_timeout(uint8_t endpoint, uint64_t timeout_ms)
 {
-	/* static: a long transfer is many short waits, and the watchdog must be fed across them */
-	static uint64_t last_pet;
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), began = READ_SYSREG(CNTVCT_EL0);
 
 	for (;;) {
@@ -114,71 +114,163 @@ usb_wait(uint8_t endpoint)
 		uint64_t size = 0;
 		usb_device_event_data data;
 
+		wdt_pet_periodic();
 		USB->handle_event(&msg, &size, &data);
 		if (msg == UsbDeviceEventDeviceStateChange) {
+			int prev = usb_connected;
+
 			usb_connected = (data.device_state == UsbDeviceStateConnected);
+			usb_rx_queued = 0;
+			if (!usb_connected && endpoint != 0xff && USB->abort_xfer != NULL) {
+				(void)USB->abort_xfer(endpoint);
+			}
+			if (usb_connected != prev) {
+				print("usb: state=%d\n", (uint64_t)usb_connected);
+			}
 			return -1;
 		}
 		/* with a kernel running, a host that went away must not keep this core from watching it */
 		if (running_live != NULL && READ_SYSREG(CNTVCT_EL0) - began > 3 * freq) {
+			if (endpoint == USB_EP_OUT) {
+				usb_rx_queued = 0;
+			}
+			if (endpoint != 0xff && USB->abort_xfer != NULL) {
+				(void)USB->abort_xfer(endpoint);
+			}
+			return -1;
+		}
+		if (timeout_ms > 0 && freq > 0 && (READ_SYSREG(CNTVCT_EL0) - began) > (timeout_ms * freq) / 1000ULL) {
+			if (endpoint == USB_EP_OUT) {
+				usb_rx_queued = 0;
+			}
+			if (endpoint != 0xff && USB->abort_xfer != NULL) {
+				(void)USB->abort_xfer(endpoint);
+			}
 			return -1;
 		}
 		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == endpoint) {
 			return data.transfer.status == UsbDeviceTransferStatusCompleteOK ? (int64_t)data.transfer.bytes_completed : -1;
 		}
-		if (READ_SYSREG(CNTVCT_EL0) - last_pet > freq) {
-			last_pet = READ_SYSREG(CNTVCT_EL0);
-			wdt_pet();
-		}
 	}
 }
 
-static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
+static int64_t
+usb_wait(uint8_t endpoint)
+{
+	return usb_wait_timeout(endpoint, 0);
+}
+
+static void
+usb_drain_events(void)
+{
+	uint64_t count = 0;
+	int prev_connected = usb_connected;
+
+	if (USB == NULL) {
+		return;
+	}
+	for (int i = 0; i < 64; i++) {
+		uint32_t msg = UsbDeviceEventNoEvent;
+		uint64_t size = 0;
+		usb_device_event_data data;
+
+		USB->handle_event(&msg, &size, &data);
+		if (msg == UsbDeviceEventNoEvent) {
+			break;
+		}
+		count++;
+		if (msg == UsbDeviceEventDeviceStateChange) {
+			usb_connected = (data.device_state == UsbDeviceStateConnected);
+			usb_rx_queued = 0;
+		} else if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == USB_EP_OUT) {
+			usb_rx_queued = 0;
+		}
+	}
+	if (count > 0 || usb_connected != prev_connected) {
+		print("usb: drained %d events (connected=%d)\n", count, (uint64_t)usb_connected);
+	}
+}
+
+static int64_t
+usb_rx_timeout(uint8_t *buf, uint64_t len, uint64_t timeout_ms)
+{
+	static efi_status last_err;
+
+	if (usb_rx_queued) {
+		usb_rx_queued = 0;      /* (every command is received the same way, into the same buffer) */
+	} else {
+		efi_status s = USB->send(USB_EP_OUT, len, buf);
+		if (EFI_ERROR(s)) {
+			if (s != last_err) {
+				last_err = s;
+				print("usb: send ep=%x err=%x\n", (uint64_t)USB_EP_OUT, (uint64_t)s);
+			}
+			return -1;
+		}
+		last_err = 0;
+	}
+	return usb_wait_timeout(USB_EP_OUT, timeout_ms);
+}
 
 static int64_t
 usb_rx(uint8_t *buf, uint64_t len)
 {
-	if (usb_rx_queued) {
-		usb_rx_queued = 0;      /* (every command is received the same way, into the same buffer) */
-	} else if (EFI_ERROR(USB->send(USB_EP_OUT, len, buf))) {
+	return usb_rx_timeout(buf, len, 0);
+}
+
+static int64_t
+usb_tx_timeout(const uint8_t *data, uint64_t len, uint64_t timeout_ms)
+{
+	static efi_status last_err;
+
+	if (data != usb_tx_buf) {
+		memcpy(usb_tx_buf, data, len);
+	}
+	efi_status s = USB->send(USB_EP_IN, len, usb_tx_buf);
+	if (EFI_ERROR(s)) {
+		if (s != last_err) {
+			last_err = s;
+			print("usb: send ep=%x err=%x\n", (uint64_t)USB_EP_IN, (uint64_t)s);
+		}
 		return -1;
 	}
-	return usb_wait(USB_EP_OUT);
+	last_err = 0;
+	return usb_wait_timeout(USB_EP_IN, timeout_ms);
 }
 
 static int64_t
 usb_tx(const uint8_t *data, uint64_t len)
 {
-	if (data != usb_tx_buf) {
-		memcpy(usb_tx_buf, data, len);
-	}
-	if (EFI_ERROR(USB->send(USB_EP_IN, len, usb_tx_buf))) {
-		return -1;
-	}
-	return usb_wait(USB_EP_IN);
+	return usb_tx_timeout(data, len, 5000);
 }
 
 static void
 fb_reply(const char *code, const char *text)
 {
 	uint32_t n = 0;
+	if (!usb_connected) {
+		return;
+	}
 	for (; *code; code++) {
 		usb_tx_buf[n++] = (uint8_t)*code;
 	}
 	for (; *text && n < 63; text++) {
 		usb_tx_buf[n++] = (uint8_t)*text;
 	}
-	usb_tx(usb_tx_buf, n);
+	usb_tx_timeout(usb_tx_buf, n, 1500);
 }
 
 static void
 fb_reply_data(uint64_t len)
 {
 	char msg[13] = "DATA00000000";
+	if (!usb_connected) {
+		return;
+	}
 	for (int i = 0; i < 8; i++) {
 		msg[4 + i] = "0123456789abcdef"[(len >> (28 - 4 * i)) & 0xf];
 	}
-	usb_tx((const uint8_t *)msg, 12);
+	usb_tx_timeout((const uint8_t *)msg, 12, 1500);
 }
 
 static int

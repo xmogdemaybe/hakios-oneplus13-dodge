@@ -1,14 +1,30 @@
 /* Part of the loader (included by loader.c, not compiled alone): the reset, the way back from the kernel, the jump into it. */
 /* ------------------------------------------------------------------------ */
 
+static const struct platform *PLAT;
+
+__attribute__((noreturn)) static void
+psci_system_reset(void)
+{
+	if (PLAT != NULL) {
+		register uint64_t x0 __asm__("x0") = 0x84000009u; /* PSCI_SYSTEM_RESET */
+		if (PLAT->psci_hvc != 0) {
+			__asm__ volatile ("hvc #0" : "+r" (x0) : : "x1", "x2", "x3");
+		} else {
+			__asm__ volatile ("smc #0" : "+r" (x0) : : "x1", "x2", "x3");
+		}
+	}
+	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+	for (;;) {
+	}
+}
+
 static void
 reboot(void)
 {
 	hc_take_back("before the reset");
 	flush_log();
-	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
-	for (;;) {
-	}
+	psci_system_reset();
 }
 
 /*

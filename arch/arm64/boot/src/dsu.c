@@ -30,7 +30,7 @@ dsu_command(char *cmd)
 	uint64_t want, got = 0, t0;
 	uint8_t *dest;
 
-	log_len = 0;
+	log_reset();
 	/*
 	 * (the storage only through UEFI's own transfer list, as the block service and the log's writer use it: a read
 	 * rings the controller's doorbell too, and after a run whose list could not be put back that slot is the kernel's)
@@ -80,7 +80,7 @@ dsu_command(char *cmd)
 		fb_reply("FAIL", "bad size or no memory window");
 		return;
 	}
-	log_len = 0;
+	log_reset();
 	dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
 	t0 = READ_SYSREG(CNTVCT_EL0);
 	for (unsigned x = 0; x < dsu_extents && got < want; x++) {

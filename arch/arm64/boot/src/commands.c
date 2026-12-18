@@ -110,7 +110,7 @@ fb_command(char *cmd)
 					table[i] = c;
 				}
 			}
-			log_len = 0;            /* (the log of a run fills it: these lines would be dropped) */
+			log_reset();            /* (the log of a run fills it: these lines would be dropped) */
 			print("ramdisk crc: %d bytes at %x\n", resident_rd_size, win_base + RESIDENT_RD_OFFSET);
 			for (uint64_t at = 0; at < resident_rd_size; at += RAMDISK_CRC_CHUNK) {
 				uint64_t n = resident_rd_size - at < RAMDISK_CRC_CHUNK ? resident_rd_size - at : RAMDISK_CRC_CHUNK;
@@ -162,7 +162,7 @@ fb_command(char *cmd)
 			if (!download_ramdisk_append) {
 				memset(&pi, 0, sizeof(pi));
 				(void)parse_payload(&pi, 0);
-				log_len = 0;
+				log_reset();
 			}
 			if ((!download_ramdisk_append && !choose_window(&pi)) || win_size <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE) {
 				fb_reply("FAIL", "no memory window");
@@ -208,7 +208,7 @@ fb_command(char *cmd)
 				}
 				while (got < total) {
 					uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
-					int64_t r = usb_rx(usb_rx_buf, want);
+					int64_t r = usb_rx_timeout(usb_rx_buf, want, 5000);
 					if (r <= 0) {
 						break;
 					}
@@ -250,7 +250,10 @@ fb_command(char *cmd)
 				}
 				fb_reply("OKAY", "");
 			} else {
-				fb_reply("FAIL", "short download");
+				print("usb: download aborted (%d/%d)\n", got, total);
+				if (usb_connected != 0) {
+					fb_reply("FAIL", "short download");
+				}
 			}
 		} else if (starts_with(cmd, "upload")) {
 			uint64_t sent = 0;
@@ -266,7 +269,10 @@ fb_command(char *cmd)
 			if (sent == staged_len) {
 				fb_reply("OKAY", "");
 			} else {
-				fb_reply("FAIL", "upload cut short");
+				print("usb: upload aborted (%d/%d)\n", sent, staged_len);
+				if (usb_connected != 0) {
+					fb_reply("FAIL", "upload cut short");
+				}
 			}
 		} else if (starts_with(cmd, "oem screenshot")) {
 			/* stage the raw framebuffer; "getvar screen" gives its geometry */
@@ -345,7 +351,7 @@ fb_command(char *cmd)
 			download_ramdisk_append = 0;
 			dsu_patch_data = NULL;
 			fb_reply("OKAY", "");
-			log_len = 0;
+			log_reset();
 			kernel_part_len = 0;            /* the last run's kernel log is not this one's */
 			print("== XNULOADER run (usb) ==\n");
 			if (!run_kernel(have_cp, cp)) {
@@ -359,7 +365,7 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "oem ufs") && !busy) {
 			/* read only: the storage's units, the GPT partitions and super's liblp metadata into the
 			   log (then "oem log" and fetch it) -- for choosing where the Darwin system image can live */
-			log_len = 0;
+			log_reset();
 			ufs_survey();
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem memmap")) {
@@ -367,19 +373,19 @@ fb_command(char *cmd)
 			print_memory_map();
 			fb_reply("OKAY", "");
 		} else if (str_eq(cmd, "oem op13-wifi-map")) {
-			log_len = 0;
+			log_reset();
 			int rc = op13_wifi_map_registers();
 			fb_reply(rc ? "FAIL" : "OKAY", rc ? "map failed" : "PCIe MMIO mapped");
 		} else if (str_eq(cmd, "oem op13-wifi-rails")) {
-			log_len = 0;
+			log_reset();
 			int rc = op13_wifi_rails_vote();
 			fb_reply(rc ? "FAIL" : "OKAY", rc ? "rails failed" : "rails voted");
 		} else if (str_eq(cmd, "oem op13-wifi-clocks")) {
-			log_len = 0;
+			log_reset();
 			const char *err = op13_wifi_clocks_on();
 			fb_reply(err ? "FAIL" : "OKAY", err ? err : "clocks on");
 		} else if (str_eq(cmd, "oem op13-wifi-link")) {
-			log_len = 0;
+			log_reset();
 			op13_wifi_mhi_survey();
 			fb_reply(op13_wifi_mhi_ready ? "OKAY" : "FAIL", op13_wifi_mhi_ready ? "MHI survey ready" : "survey failed");
 		} else if (starts_with(cmd, "oem op13-wifi-smmu ")) {
@@ -388,11 +394,11 @@ fb_command(char *cmd)
 				fb_reply("FAIL", "step");
 				return;
 			}
-			log_len = 0;
+			log_reset();
 			int rc = op13_wifi_smmu_step(step_n[0] - '0');
 			fb_reply(rc ? "FAIL" : "OKAY", rc ? "step failed; inspect log" : "step complete");
 		} else if (str_eq(cmd, "oem op13-wifi-transfer-prepare")) {
-			log_len = 0;
+			log_reset();
 			int rc = op13_wifi_transfer_prepare();
 			if (!rc) {
 				download_to_wmi = 0;
@@ -409,11 +415,9 @@ fb_command(char *cmd)
 			}
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
-			register uint64_t x0 __asm__("x0") = 0x84000009u; /* PSCI_SYSTEM_RESET */
 			fb_reply("OKAY", "");
 			BS->stall(200000);
-			__asm__ volatile ("smc #0" : "+r" (x0) : : "x1", "x2", "x3");
-			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+			psci_system_reset();
 		} else {
 			fb_reply("FAIL", "unknown command");
 		}
@@ -470,12 +474,16 @@ usb_command_loop(void)
 		char cmd[128];
 		int64_t n;
 
+		wdt_pet_periodic();
 		if (!usb_connected) {
 			usb_wait(0xff); /* returns on the next cable state change */
 			continue;
 		}
 		n = usb_rx(usb_rx_buf, 511);
 		if (n <= 0) {
+			usb_drain_events();
+			wdt_pet_periodic();
+			BS->stall(20000);
 			continue;
 		}
 		if (n >= (int64_t)sizeof(cmd)) {
