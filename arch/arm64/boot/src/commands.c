@@ -358,6 +358,8 @@ fb_command(char *cmd)
 				set_result("not-started", 0, 0);
 				compose_logs(NULL, 0);
 			}
+			console_banner();
+			menu_redraw("returned from XNU");
 		} else if (starts_with(cmd, "oem hang")) {
 			fb_reply("OKAY", "watchdog test: not petting any more");
 			for (;;) {
@@ -469,29 +471,77 @@ usb_poll_command(void)
 static void
 usb_command_loop(void)
 {
+	static efi_status last_send_err;
+	uint32_t send_err_streak = 0;
+	uint64_t last_auto_reinit = 0;
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+
 	screen_quiet = 1;
+	menu_init();
 	for (;;) {
+		uint32_t msg = UsbDeviceEventNoEvent;
+		uint64_t size = 0;
+		usb_device_event_data data;
 		char cmd[128];
-		int64_t n;
 
 		wdt_pet_periodic();
-		if (!usb_connected) {
-			usb_wait(0xff); /* returns on the next cable state change */
+		if (usb_connected && !usb_rx_queued) {
+			efi_status s = USB->send(USB_EP_OUT, 511, usb_rx_buf);
+			if (EFI_ERROR(s)) {
+				if (s != last_send_err) {
+					last_send_err = s;
+					print("usb: send ep=%x err=%x\n", (uint64_t)USB_EP_OUT, (uint64_t)s);
+				}
+				send_err_streak++;
+				usb_drain_events();
+				if (send_err_streak >= 3 && freq > 0 &&
+				    (last_auto_reinit == 0 || READ_SYSREG(CNTVCT_EL0) - last_auto_reinit >= 5 * freq)) {
+					send_err_streak = 0;
+					last_auto_reinit = READ_SYSREG(CNTVCT_EL0);
+					menu_redraw("USB error; auto-resetting...");
+					(void)usb_reinit();
+					menu_redraw("USB auto-reset (waiting host)");
+				}
+				menu_poll();
+				BS->stall(10000);
+				continue;
+			}
+			last_send_err = 0;
+			send_err_streak = 0;
+			usb_rx_queued = 1;
+		}
+		USB->handle_event(&msg, &size, &data);
+		if (msg == UsbDeviceEventDeviceStateChange) {
+			int prev = usb_connected;
+
+			usb_connected = (data.device_state == UsbDeviceStateConnected);
+			usb_rx_queued = 0;
+			if (!usb_connected && USB->abort_xfer != NULL) {
+				(void)USB->abort_xfer(USB_EP_OUT);
+			}
+			if (usb_connected != prev) {
+				print("usb: state=%d\n", (uint64_t)usb_connected);
+			}
+			menu_poll();
 			continue;
 		}
-		n = usb_rx(usb_rx_buf, 511);
-		if (n <= 0) {
-			usb_drain_events();
-			wdt_pet_periodic();
-			BS->stall(20000);
+		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == USB_EP_OUT) {
+			usb_rx_queued = 0;
+			if (data.transfer.status != UsbDeviceTransferStatusCompleteOK || data.transfer.bytes_completed == 0) {
+				continue;
+			}
+			if (data.transfer.bytes_completed >= sizeof(cmd)) {
+				fb_reply("FAIL", "command too long");
+				continue;
+			}
+			memcpy(cmd, usb_rx_buf, (size_t)data.transfer.bytes_completed);
+			cmd[data.transfer.bytes_completed] = 0;
+			fb_command(cmd);
 			continue;
 		}
-		if (n >= (int64_t)sizeof(cmd)) {
-			fb_reply("FAIL", "command too long");
-			continue;
+		menu_poll();
+		if (msg == UsbDeviceEventNoEvent) {
+			BS->stall(1000);
 		}
-		memcpy(cmd, usb_rx_buf, (size_t)n);
-		cmd[n] = 0;
-		fb_command(cmd);
 	}
 }

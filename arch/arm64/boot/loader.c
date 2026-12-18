@@ -61,6 +61,7 @@ static void usb_drain_events(void);
 
 #include "src/run.c"              /* the kernel loaded, given its device tree and boot arguments, and run */
 #include "src/usb.c"              /* the USB command channel: a small server of the fastboot protocol */
+#include "src/menu.c"             /* non-blocking SPMI v7 button menu below the banner */
 #include "src/op13_wifi_loader.c" /* WCN7850 PCIe + MHI bring-up and DMA lease handoff */
 #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */

@@ -52,15 +52,17 @@ usb_dummy_notify(void *event, void *ctx)
 {
 }
 
+static const void *usb_cfg_ptr = usb_cfg_desc;
+static const void *usb_ss_cfg_ptr = usb_ss_cfg_desc;
+static const void *usb_strings[5] = { usb_str0, usb_str_mfr, usb_str_prod, usb_str_serial, usb_str_iface };
+static usb_device_descriptor_set usb_desc_set;
+
 static int
 usb_start(void)
 {
 	static const efi_guid usb_guid = HAKIOS_USB_DEVICE_GUID;
 	static const efi_guid qcom_usb_guid = QCOM_USB_DEVICE_GUID;
 	static const efi_guid init_guid = QCOM_USB_INIT_EVENT_GUID;
-	static const void *cfg = usb_cfg_desc, *ss_cfg = usb_ss_cfg_desc;
-	static const void *strings[5] = { usb_str0, usb_str_mfr, usb_str_prod, usb_str_serial, usb_str_iface };
-	static usb_device_descriptor_set set;
 	void *event;
 
 	if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {
@@ -75,15 +77,15 @@ usb_start(void)
 			return 0;
 		}
 	}
-	set.device_descriptor = usb_dev_desc;
-	set.descriptors = &cfg;
-	set.ss_device_descriptor = usb_ss_dev_desc;
-	set.ss_descriptors = &ss_cfg;
-	set.device_qualifier = usb_qualifier;
-	set.bos = usb_bos;
-	set.string_count = 5;
-	set.strings = strings;
-	efi_status s = USB->start_ex(&set);
+	usb_desc_set.device_descriptor = usb_dev_desc;
+	usb_desc_set.descriptors = &usb_cfg_ptr;
+	usb_desc_set.ss_device_descriptor = usb_ss_dev_desc;
+	usb_desc_set.ss_descriptors = &usb_ss_cfg_ptr;
+	usb_desc_set.device_qualifier = usb_qualifier;
+	usb_desc_set.bos = usb_bos;
+	usb_desc_set.string_count = 5;
+	usb_desc_set.strings = usb_strings;
+	efi_status s = USB->start_ex(&usb_desc_set);
 	if (EFI_ERROR(s)) {
 		print("usb: start failed %x\n", s);
 		return 0;
@@ -154,12 +156,6 @@ usb_wait_timeout(uint8_t endpoint, uint64_t timeout_ms)
 	}
 }
 
-static int64_t
-usb_wait(uint8_t endpoint)
-{
-	return usb_wait_timeout(endpoint, 0);
-}
-
 static void
 usb_drain_events(void)
 {
@@ -191,6 +187,33 @@ usb_drain_events(void)
 	}
 }
 
+static int
+usb_reinit(void)
+{
+	efi_status s_stop = 0, s_start;
+
+	if (USB == NULL || USB->start_ex == NULL) {
+		return 0;
+	}
+	if (USB->abort_xfer != NULL) {
+		(void)USB->abort_xfer(USB_EP_OUT);
+		(void)USB->abort_xfer(USB_EP_IN);
+	}
+	if (USB->stop != NULL) {
+		s_stop = USB->stop();
+	}
+	usb_connected = 0;
+	usb_rx_queued = 0;
+	BS->stall(50000);
+	s_start = USB->start_ex(&usb_desc_set);
+	print("usb: reinit stop=%x start_ex=%x\n", (uint64_t)s_stop, (uint64_t)s_start);
+	if (EFI_ERROR(s_start)) {
+		return 0;
+	}
+	usb_drain_events();
+	return 1;
+}
+
 static int64_t
 usb_rx_timeout(uint8_t *buf, uint64_t len, uint64_t timeout_ms)
 {
@@ -210,12 +233,6 @@ usb_rx_timeout(uint8_t *buf, uint64_t len, uint64_t timeout_ms)
 		last_err = 0;
 	}
 	return usb_wait_timeout(USB_EP_OUT, timeout_ms);
-}
-
-static int64_t
-usb_rx(uint8_t *buf, uint64_t len)
-{
-	return usb_rx_timeout(buf, len, 0);
 }
 
 static int64_t

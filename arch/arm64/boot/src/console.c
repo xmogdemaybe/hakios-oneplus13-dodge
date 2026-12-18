@@ -60,7 +60,7 @@ console_raw_puts(const char *s)
 	}
 }
 
-static uint64_t con_cols = 80, con_rows = 25;
+static uint64_t con_cols = 80, con_rows = 25, con_menu_row = 20;
 
 static void
 console_pad(uint64_t n)
@@ -142,6 +142,10 @@ console_banner(void)
 	console_pad(box_pad);
 	console_raw_puts("  build: " HAKIOS_GIT_REV "\n");
 #endif
+	con_menu_row = top_pad + BANNER_ART_H + 5;
+	if (con_rows > 6 && con_menu_row > con_rows - 6) {
+		con_menu_row = con_rows - 6;
+	}
 }
 
 static void
