@@ -9859,9 +9859,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                  draw->blend_color[2], draw->blend_color[3] } });
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write.
+    * Metal ignores depth/stencil state with no attachment; freedreno dereferences
+    * pfb->zsbuf.texture in batch_draw_tracking_for_dirty_bits when depth_enabled is set.
     */
-   pipe->bind_depth_stencil_alpha_state(pipe, draw->depth_stencil ? draw->depth_stencil->cso
-                                                                  : render->dsa);
+   pipe->bind_depth_stencil_alpha_state(pipe, (draw->depth && draw->depth_stencil)
+                                                 ? draw->depth_stencil->cso
+                                                 : render->dsa);
    /* Metal keeps the reference value on the encoder and not in the state object, so it
     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
     * width; Metal's is a uint32 and only those bits can match anything.
