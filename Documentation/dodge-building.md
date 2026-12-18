@@ -201,7 +201,10 @@ $FB stage /tmp/payload.bin
 $FB oem run
 ```
 
-*(Для постоянной работы алерт-слайдера замените `slider_probe=1` на калибровку своего экземпляра `slider_cal=xU,yU,zU,xM,yM,zM,xD,yD,zD` по сырым координатам из первого прогона.)*
+> [!IMPORTANT]
+> **Bluetooth (`WCN7850` / Brahma v2.0, A2DP):** драйвер в ядре поддерживает работу A2DP и кнопок громкости на `3.2` Мбод (`bt=2 bt_baud=3200000`), но приватных проприетарных блобов прошивок (`brhbtfw20.tlv`, `brhbtnv20.bin`) в репозитории **нет**. Изначально собирается версия **без поддержки `3` Мбод**; если нужен готовый билд с поддержкой `3` Мбод — обращайтесь в Telegram владельца репозитория.
+
+*(Для постоянной работы алерт-слайдера замените `slider_probe=1` на калибровку своего экземпляра `slider_cal=xU,yU,zU,xM,yM,zM,xD,yD,zD` по сырым координатам из первого прогона. Для включения звука добавьте `sound=4 sound_below=0 sound_pad=1 sound_pause=0`.)*
 
 ---
 
@@ -213,12 +216,13 @@ ssh -i "$WORKDIR/ssh/id_phone" root@IP_ТЕЛЕФОНА
 scp -O -i "$WORKDIR/ssh/id_phone" /локальный/файл root@IP_ТЕЛЕФОНА:/var/tmp/
 ```
 
-Снятие лога и возврат в Android (после срабатывания `loader_return_after`):
+Снятие лога и возврат в Android (после срабатывания `loader_return_after` `xnuloader` сам перерисует экран с SPMI-меню `Reboot to Android` / `Reset USB` и при ошибках USB автоматически выполнит `usb_reinit()`):
 ```fish
 $FB oem logdump
 $FB get_staged $WORKDIR/logs/ios26_runN.log
 $FB reboot
 ```
+*(Вернуться в Android или принудительно сбросить USB можно также напрямую кнопками `Vol+`/`Vol-` и `Power` в меню загрузчика.)*
 
 ---
 

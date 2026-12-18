@@ -9,8 +9,8 @@
 
 | Путь | Назначение |
 | --- | --- |
-| `arch/arm64/boot/` | UEFI-загрузчик `xnuloader` (`loader.c`, `src/run.c`, `src/commands.c`, `src/op13_wifi/`, `mkpayload.py`, `mkboot.py`) и DTS платы `arch/arm64/boot/dts/dodge/` (`board.dts`, `soc.dtsi` — отслеживаются через `git add -f`) |
-| `drivers/board/` | Драйверы периферии: GPU `drivers/board/adreno8/`, Wi-Fi (`wifi.c`, `mhi*.c`, `lx.c`, `sta.c`, `apple80211.c`), батарея/ADSP (`battery_adsp.c`), хаптик (`haptic_pmih.inc`), алерт-слайдер (`slider_ak09970.inc`), тач (`synaptics.c`), кнопки (`buttons.c`), подсветка (`backlight.c`), `spmi.h` |
+| `arch/arm64/boot/` | UEFI-загрузчик `xnuloader` (`loader.c`, `src/run.c`, `src/usb.c`, `src/menu.c`, `src/commands.c`, `src/watchdog.c`, `src/op13_wifi/`, `mkpayload.py`, `mkboot.py`) и DTS платы `arch/arm64/boot/dts/dodge/` (`board.dts`, `soc.dtsi` — отслеживаются через `git add -f`) |
+| `drivers/board/` | Драйверы периферии: GPU `drivers/board/adreno8/`, Wi-Fi (`wifi.c`, `mhi*.c`, `lx.c`, `sta.c`, `apple80211.c`), Bluetooth (`bt_wcn7850.c`, `bt_wcn7850_qca.h`), аудио (`sound_reach.inc`, `sound.c`, `speaker.c`), батарея/ADSP (`battery_adsp.c`), хаптик (`haptic_pmih.inc`), алерт-слайдер (`slider_ak09970.inc`), тач (`synaptics.c`), кнопки (`buttons.c`), подсветка (`backlight.c`), `spmi.h` |
 | `drivers/iokit/` | IOKit-обвязка: `BoardGPU.cpp` (Adreno 830 / `IOSurface` + `flush_dcache64` по смене `seed`), `BoardBattery.cpp` (`ChargerData` для iOS 26) и др. |
 | `include/board/` | Общие заголовки между ядром, драйверами, userland и `ath12k.o` |
 | `kernel/` | Сборка ядра (`build.sh`, `assemble.sh`, `export.sh`, `verify.sh`, `patches/`) и `kernel/ath12k/build.sh` (сборка `ath12k.o` с патчем `v3-peer0-fix` из `hakios_devices_dodge`) |
@@ -27,7 +27,7 @@
 ```text
 $WORKDIR/
 ├── hakios-xnu-kernel/          # Этот репозиторий (origin: xmogdemaybe/hakios-oneplus13-dodge)
-├── hakios_devices_dodge/       # wuxianlin/hakios_devices_dodge (a13be6f, только для чтения: fw-gpu/, fw-wifi/, fw-audio/, wifi/ath12k/)
+├── hakios_devices_dodge/       # wuxianlin/hakios_devices_dodge (a13be6f, только для чтения: fw-gpu/, fw-wifi/, fw-audio/, fw-bt/, wifi/ath12k/; приватные BT-блобы 3 Мбод в этом репо отсутствуют)
 ├── xnu-12377-hakios/           # Собранное дерево XNU и бинарь mach.development.bcm2837
 ├── xnu-12377-hakios-deps/      # Зависимости XNU и собранный build/ath12k/out/ath12k.o
 ├── ios26/                      # Распакованный IPSW 23G90:
@@ -53,13 +53,13 @@ $WORKDIR/
 > **Не смешивайте образы и флаги между режимами GPU/Metal и `gpu=0`.**
 > Запуск с `metal=1` поверх `system26-prune.apfs` (или без `METAL_GALLIUM=1` / `GPU_FW` в `root26-darwin.apfs`) приводит к сломанному рендеру и падениям UI.
 
-| Параметр | GPU / Metal (`feat/gpu-adreno8-metal`, основной) | Software fallback (`gpu=0`, `common`) |
+| Параметр | GPU / Metal (`common`, основной) | Software fallback (`gpu=0`) |
 | --- | --- | --- |
 | **Сборка `root26-darwin.apfs`** | `METAL_GALLIUM=1 RC_JOBS=darwin/userland/rc.jobs.ssh GPU_FW=.../fw-gpu` (внутри `bin/dropbear`, `fw/gen80000_*`, `libhakios-air.dylib`, `HakiosMetal`) | `RC_JOBS=darwin/userland/rc.jobs.ssh` (или `SHARE=1` в CI без SSH) |
 | **Сборка системного образа** | `mkimage26.py --prune --metal .../system26-prune-metal.apfs` | `mkimage26.py --prune .../system26-prune.apfs` |
 | **Файл в `$FB stage`** | `system26-prune-metal.apfs` | `system26-prune.apfs` |
 | **Ключевые флаги `--cmdline`** | `gpu=0 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_secure_preflight=4 adreno8_watch=2 adreno8_speed=6 gpu_coherent=1 metal=1 metal_profile=1 metal_skip=none caenv=CA_DISABLE_INLINE_SDFS=1` | `gpu=0` (без `adreno8*` и `metal*`) |
-| **CI-артефакт (`./run.sh`)** | Не собирается в текущем `build.yml` | Собирается в `build.yml` (`common`, `SHARE=1`, без SSH) |
+| **CI-артефакт (`./run.sh`)** | Собирается по умолчанию в `build.yml` (`common`, `SHARE=1`, без SSH и приватных BT-блобов 3 Мбод) | Доступен через `workflow_dispatch` (`gpu_mode=gpu0`) |
 
 ---
 
