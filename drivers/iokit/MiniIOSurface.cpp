@@ -138,6 +138,7 @@ static uint32_t         gSurfaceTraced;                         /* (a tunable is
  * and who looks them up from a port (another program, which shows it: the window server for a layer).
  */
 static char             gSurfaceTraceOf[32];
+static bool             gSurfaceSnapshotCached; /* gpu_cached=1 or gpu_coherent=1: WB snapshot for CPU/SMMU parity */
 
 extern "C" void loader_log_line(const char *line);
 
@@ -933,7 +934,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		/* the pixels as they are now (see `snapshot`): rows to spare after them, as freedreno lays an image out
 		 * with its height aligned to four rows, and the page after (BoardGPU.cpp clientSurfaceBuffer) */
 		s->snapshot = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | (gSurfaceSnapshotCached ? 0 : kIOMapWriteCombineCache),
 		    (vm_size_t) round_page_64((uint64_t) alloc + 4 * (uint64_t) bpr) + PAGE_SIZE, PAGE_SIZE);
 		if (s->snapshot != NULL) {
 			s->snapshotLock = IOLockAlloc();
@@ -1289,6 +1290,10 @@ MiniIOSurfaceStart(IOService * provider)
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
 		gSurfaceTraceOf[0] = 0;
 	}
+	uint32_t cached = 0, coherent = 0;
+	gSurfaceSnapshotCached =
+	    (PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0) ||
+	    (PE_parse_boot_argn("gpu_coherent", &coherent, sizeof(coherent)) && coherent != 0);
 	gSurfaceClearing = thread_call_allocate(surfaceMemoryClear, NULL);
 	root = OSTypeAlloc(IOCoreSurfaceRoot);
 	if (root == NULL || !root->init() || !root->attach(provider)) {

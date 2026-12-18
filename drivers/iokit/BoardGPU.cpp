@@ -283,6 +283,23 @@ static struct {
 	uint32_t shownWaits;                    /* submissions that waited for the display's copy of a surface they draw into */
 } gGPUStat;
 
+/* Flush a buffer's physical segments out of the data cache (when no kernel mapping is used). */
+static void
+gpuFlushPhysical(IOMemoryDescriptor * memory, uint64_t size)
+{
+	for (uint64_t offset = 0; offset < size;) {
+		IOByteCount length = 0;
+		addr64_t phys = memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+
+		if (phys == 0 || length == 0) {
+			break;
+		}
+		length = MIN(length, size - offset);
+		flush_dcache64(phys, (unsigned) length, TRUE);
+		offset += length;
+	}
+}
+
 /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
 static bool
 gpuWait(uint32_t fence, uint64_t milliseconds)
@@ -1309,7 +1326,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	 */
 	for (int attempt = 0; attempt < 2; attempt++) {
 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut | kIOMemoryPageable |
-		    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+		    ((gGPUCached || gGPUCoherent) ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
 		if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
 			memory->release();
 			memory = NULL;
@@ -1562,7 +1579,7 @@ HakiosGPUUserClient::clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surfac
 		 * window server takes such a surface when it has been drawn; what it is to show is what was there then.
 		 */
 		IOBufferMemoryDescriptor * copy = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-		    kIODirectionInOut | kIOMemoryKernelUserShared | (gGPUCached ? 0 : kIOMapWriteCombineCache),
+		    kIODirectionInOut | kIOMemoryKernelUserShared | ((gGPUCached || gGPUCoherent) ? 0 : kIOMapWriteCombineCache),
 		    (vm_size_t) round_page_64(length + 4 * (uint64_t) s->info.bytesPerRow) + PAGE_SIZE, PAGE_SIZE);
 
 		if (copy != NULL) {
@@ -1840,24 +1857,19 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			continue;
 		} else if (b->client) {
 			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
-			for (uint64_t offset = 0; offset < b->size;) {
-				IOByteCount length = 0;
-				addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
-
-				if (phys == 0 || length == 0) {
-					break;
-				}
-				length = MIN(length, b->size - offset);
-				flush_dcache64(phys, (unsigned) length, TRUE);
-				offset += length;
-			}
+			gpuFlushPhysical(b->memory, b->size);
 			gGPUStat.flushed += b->size;
 			continue;
 		} else if (!(b->flags & GPU_BUFFER_HOST) && (!b->seen || !gGPUCached)) {
 			continue;               /* (a kHakiosHost buffer is the program's cached memory: pushed out every time) */
 		}
 		if (b->kernel == NULL) {
-			continue;               /* (a buffer of no kernel mapping: write-combined for the program, nothing cached) */
+			if (!gGPUCoherent && b->memory != NULL) {
+				uint64_t bytes = b->flushSize ? b->flushSize : b->size;
+				gpuFlushPhysical(b->memory, bytes);
+				gGPUStat.flushed += bytes;
+			}
+			continue;               /* (no kernel mapping: flushed by physical segments when non-coherent) */
 		}
 		hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
 		gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
@@ -2196,17 +2208,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			} else if (!gGPUCoherent && b != NULL && b->memory != NULL &&
 			    ((r.cpuPrep.op & MSM_PREP_READ) != 0 || !(r.cpuPrep.op & MSM_PREP_NOSYNC)) &&
 			    (b->surface != NULL || b->client || (b->flags & GPU_BUFFER_HOST) != 0 || gGPUCached)) {
-				for (uint64_t offset = 0; offset < b->size;) {
-					IOByteCount length = 0;
-					addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
-
-					if (phys == 0 || length == 0) {
-						break;
-					}
-					length = MIN(length, b->size - offset);
-					flush_dcache64(phys, (unsigned) length, TRUE);
-					offset += length;
-				}
+				gpuFlushPhysical(b->memory, b->size);
 			}
 		}
 		IOLockUnlock(gGPULock);
