@@ -4943,7 +4943,7 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	rw_pipe_enter();
 	if (MESA(texture_write, _texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
 			       stride, why, sizeof(why)) != 0) {
-		rw_print("writing texels: %s\n", why);
+		RW_AGAIN("writing texels: %s\n", why);
 	}
 	rw_pipe_leave();
 }
