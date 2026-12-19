@@ -685,6 +685,8 @@ int rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings 
 
 /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
 int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
+/* Submit everything recorded so far without waiting on a fence. */
+void rwa_flush(struct rwa_device *device);
 /* whether rwa_render_draw waits for each draw (default true; a driver that calls rwa_finish once a command buffer sets false) */
 void rwa_draw_wait(int wait);
 

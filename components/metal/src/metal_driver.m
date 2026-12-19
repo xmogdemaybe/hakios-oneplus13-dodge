@@ -777,6 +777,7 @@ static struct {
 							  char *, size_t);
 	void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 	int (*finish)(struct rwa_device *, char *, size_t);
+	void (*flush)(struct rwa_device *);
 	void (*draw_wait)(int);
 	void (*constants_register)(const void *, size_t, const struct rwa_constant *, unsigned);
 	/* rwa_linked_register: what a pipeline links into a stage (MTLLinkedFunctions) */
@@ -853,6 +854,7 @@ mesa_available(void)
 	*(void **)&mesa.depth_stencil_create = dlsym(mesa.handle, "rwa_depth_stencil_create");
 	*(void **)&mesa.depth_stencil_destroy = dlsym(mesa.handle, "rwa_depth_stencil_destroy");
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
+	*(void **)&mesa.flush = dlsym(mesa.handle, "rwa_flush");
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
 	*(void **)&mesa.constants_register = dlsym(mesa.handle, "rwa_constants_register");
 	*(void **)&mesa.linked_register = dlsym(mesa.handle, "rwa_linked_register");
@@ -6303,13 +6305,51 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	 * thread's draw: the context is one, rw_pipe_lock) */
 	uint64_t t0 = mach_absolute_time();
 	unsigned draws = 0, dispatches = 0, blits = 0;
+	BOOL needsFinish = NO;
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			blits++;
+			if (!needsFinish) {
+				if ([work->blitTo isKindOfClass:[HakiosMetalTexture class]]) {
+					HakiosMetalTexture *t = (HakiosMetalTexture *)work->blitTo;
+					if (t->_copiedFromBuffer != nil || (t->_copiedFrom != NULL && t->_ycbcr == 0)) {
+						needsFinish = YES;
+					}
+				} else if ([work->blitTo isKindOfClass:[HakiosMetalBuffer class]]) {
+					HakiosMetalBuffer *buf = (HakiosMetalBuffer *)work->blitTo;
+					if ([buf hakiosCallerBytes] != NULL &&
+					    (work->blit == RW_BLIT_BUFFER || work->blit == RW_BLIT_FILL ||
+					     work->blit == RW_BLIT_TO_BUFFER)) {
+						needsFinish = YES;
+					}
+				}
+			}
 		} else if (work->render != nil) {
 			draws++;
+			if (!needsFinish) {
+				for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
+					if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]]) {
+						HakiosMetalTexture *t = (HakiosMetalTexture *)work->color[i];
+						if (t->_copiedFromBuffer != nil || (t->_copiedFrom != NULL && t->_ycbcr == 0)) {
+							needsFinish = YES;
+							break;
+						}
+					}
+				}
+			}
 		} else if (!work->clearOnly) {
 			dispatches++;
+			needsFinish = YES;
+		} else if (!needsFinish) {
+			for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
+				if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]]) {
+					HakiosMetalTexture *t = (HakiosMetalTexture *)work->color[i];
+					if (t->_copiedFromBuffer != nil || (t->_copiedFrom != NULL && t->_ycbcr == 0)) {
+						needsFinish = YES;
+						break;
+					}
+				}
+			}
 		}
 	}
 	_status = RW_CB_COMMITTED;
@@ -6412,7 +6452,11 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		}
 	}
 	/* the draws of this command buffer, submitted together and waited for once (rwa_draw_wait(false)) */
-	if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
+	BOOL didNonBlockingFlush = NO;
+	if (!needsFinish && mesa.flush != NULL && [_work count] != 0) {
+		MESA_VOID(flush, [[_queue device] mesaDevice]);
+		didNonBlockingFlush = YES;
+	} else if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
 	    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
 		static uint32_t said;
 		uint32_t n = __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED);
@@ -6429,6 +6473,10 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		goto done;
 	}
 	/* the surfaces this buffer drew into through copies of them, written back (-writeBackToSurface) */
+	if (didNonBlockingFlush) {
+		_status = RW_CB_SCHEDULED;
+		goto done;
+	}
 	for (HakiosMetalWork *work in _work) {
 		if (work->blit != 0) {
 			if ([work->blitTo isKindOfClass:[HakiosMetalTexture class]]) {

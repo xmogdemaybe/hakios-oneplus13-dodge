@@ -6270,6 +6270,13 @@ rwa_finish(struct rwa_device *device, char *why, size_t why_size)
    return finish_or_say_why(device, false, "work", why, why_size);
 }
 
+void
+rwa_flush(struct rwa_device *device)
+{
+   if (device && device->pipe)
+      device->pipe->flush(device->pipe, NULL, 0);
+}
+
 /*
  * ---------------------------------------------------------------------------------------
  * Drawing.
