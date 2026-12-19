@@ -230,10 +230,16 @@ struct rwa_buffer {
 static bool msaa_pretended(const struct pipe_screen *screen, enum pipe_format format,
                            enum pipe_texture_target target, unsigned samples, unsigned bind);
 
+struct rwa_tex_init {
+   unsigned ref;
+   unsigned initialized; /* 0 = fresh newTex (uninitialized), 1 = valid/written */
+};
+
 struct rwa_texture {
    struct rwa_device *device;
    struct pipe_resource *res;
    struct pipe_sampler_view *view;  /* made when a dispatch first samples it, then kept */
+   struct rwa_tex_init *init;       /* shared refcounted init state across views */
    enum pipe_format format;         /* a VIEW's format (rwa_texture_view); NONE: the resource's */
    struct rwa_texture_shape shape;
    const char *format_name;         /* the MTLPixelFormat, spelled out */
@@ -2632,6 +2638,13 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    texture->pretended_samples = pretend ? samples : 0;
    texture->shader_read = read;
    texture->shader_write = write;
+   texture->init = calloc(1, sizeof(*texture->init));
+   if (!texture->init) {
+      free(texture);
+      return NULL;
+   }
+   texture->init->ref = 1u;
+   texture->init->initialized = (import != NULL) ? 1u : 0u;
 
    struct pipe_resource templ = {
       .target = target, .format = fmt->pipe,
@@ -2677,6 +2690,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
                             "need at least %u: this GPU's import refuses a pitch narrower "
                             "than the image", import->id, import->row_bytes, width, texel,
              width * texel);
+         free(texture->init);
          free(texture);
          return NULL;
       }
@@ -2686,6 +2700,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
                             "refuses a pitch it would have to change (the kernel's own "
                             "surfaces are aligned to 64 already)", import->id,
              import->row_bytes);
+         free(texture->init);
          free(texture);
          return NULL;
       }
@@ -2707,6 +2722,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
                             "this request was checked and is fine: a %ux%u %s of %s with "
                             "%u bytes a row", rwa_device_name(device), width, height,
              type_name, fmt->name, import->row_bytes);
+         free(texture->init);
          free(texture);
          return NULL;
       }
@@ -2727,6 +2743,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
                             "memory of a process's own, and it knows nothing of an ID that "
                             "was never made shareable", rwa_device_name(device), import->id,
              width, height, type_name, fmt->name, import->row_bytes, import->offset);
+         free(texture->init);
          free(texture);
          return NULL;
       }
@@ -2739,6 +2756,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
                          "dozen allocations in one boot this driver starts refusing outright "
                          "(docs/air.md section 4)", width, height, depth, type_name,
           fmt->name);
+      free(texture->init);
       free(texture);
       return NULL;
    }
@@ -2899,6 +2917,9 @@ rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, unsigned mtl_type,
    *t = *of;
    t->view = NULL;
    t->res = NULL;
+   t->init = of->init;
+   if (t->init)
+      __atomic_add_fetch(&t->init->ref, 1u, __ATOMIC_RELAXED);
    pipe_resource_reference(&t->res, of->res);
    t->format = fmt->pipe;
    t->format_name = fmt->name;
@@ -2960,6 +2981,69 @@ rwa_texture_set_swizzle(struct rwa_texture *texture, unsigned r, unsigned g,
       pipe_sampler_view_reference(&texture->view, NULL);
 }
 
+static inline bool
+rwa_texture_is_init(const struct rwa_texture *t)
+{
+   return !t || !t->init || __atomic_load_n(&t->init->initialized, __ATOMIC_ACQUIRE) != 0u;
+}
+
+static inline void
+rwa_texture_mark_init(struct rwa_texture *t)
+{
+   if (t && t->init)
+      __atomic_store_n(&t->init->initialized, 1u, __ATOMIC_RELEASE);
+}
+
+static inline bool
+rwa_box_covers_full_tex(const struct rwa_texture *t, unsigned abs_level,
+                        const struct pipe_box *box)
+{
+   const struct pipe_resource *res = t->res;
+   unsigned h = (res->target == PIPE_TEXTURE_1D || res->target == PIPE_TEXTURE_1D_ARRAY)
+                   ? 1u
+                   : (res->height0 ? res->height0 : 1u);
+   return res->last_level == 0 && res->array_size == 1 && res->depth0 == 1 &&
+          abs_level == 0 &&
+          box->x == 0 && box->y == 0 && box->z == 0 &&
+          (unsigned)box->width == res->width0 &&
+          (unsigned)box->height == h &&
+          (unsigned)box->depth == 1u;
+}
+
+static void
+rwa_texture_clear_if_uninit(struct rwa_texture *t)
+{
+   if (!t || !t->res || !t->init ||
+       __atomic_load_n(&t->init->initialized, __ATOMIC_ACQUIRE) != 0u)
+      return;
+   struct pipe_context *pipe = t->device ? t->device->pipe : NULL;
+   if (!pipe || !pipe->clear_texture)
+      return;
+   static const uint32_t zero_px[4] = { 0, 0, 0, 0 };
+   struct pipe_resource *res = t->res;
+   if (res->nr_samples > 1)
+      return;
+   bool is_1d_arr = res->target == PIPE_TEXTURE_1D_ARRAY;
+   bool is_1d = res->target == PIPE_TEXTURE_1D;
+   bool is_3d = res->target == PIPE_TEXTURE_3D;
+   for (unsigned lv = 0; lv <= res->last_level; lv++) {
+      struct pipe_box full_box = {
+         .x = 0,
+         .y = 0,
+         .z = 0,
+         .width = (int)u_minify(res->width0, lv),
+         .height = is_1d_arr ? (int)MAX2(res->array_size, 1u)
+                 : is_1d     ? 1
+                             : (int)u_minify(res->height0 ? res->height0 : 1u, lv),
+         .depth = is_3d     ? (int)u_minify(res->depth0 ? res->depth0 : 1u, lv)
+                : is_1d_arr ? 1
+                            : (int)MAX2(res->array_size, 1u),
+      };
+      pipe->clear_texture(pipe, res, lv, &full_box, zero_px);
+   }
+   __atomic_store_n(&t->init->initialized, 1u, __ATOMIC_RELEASE);
+}
+
 void
 rwa_texture_destroy(struct rwa_texture *texture)
 {
@@ -2978,6 +3062,8 @@ rwa_texture_destroy(struct rwa_texture *texture)
    if (texture->view)
       pipe_sampler_view_reference(&texture->view, NULL);
    pipe_resource_reference(&texture->res, NULL);
+   if (texture->init && __atomic_sub_fetch(&texture->init->ref, 1u, __ATOMIC_ACQ_REL) == 0u)
+      free(texture->init);
    free(texture);
 }
 
@@ -3135,10 +3221,16 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
     * the obvious product.
     */
    size_t layer_stride = row * util_format_get_nblocksy(texture->res->format, box.height);
+   unsigned abs_level = texture->first_level + level;
+   bool full = rwa_box_covers_full_tex(texture, abs_level, &box);
+   if (!full)
+      rwa_texture_clear_if_uninit(texture);
    texture->device->pipe->texture_subdata(texture->device->pipe, texture->res,
-                                          texture->first_level + level,
+                                          abs_level,
                                           PIPE_MAP_WRITE, &box, bytes, row,
                                           layer_stride);
+   if (full)
+      rwa_texture_mark_init(texture);
    return 0;
 }
 
@@ -4249,14 +4341,12 @@ slot_shapes(nir_shader *cs, struct rwa_slot slots[RWA_MAX_TEXTURES],
              * texture read through Metal's read() becomes a txf whose dest_type is
              * float16, and that is the type the slot holds. An image_load's dest_type
              * and an image_store's src_type are not: with format=none they mean "raw
-             * bits, the bound image's format decides the conversion", so the front end
-             * emits uint for both, and BlitKernel_Unorm -- whose dst is declared
-             * texture2d<half, write> -- stores through src_type=uint. Reading that as a
-             * claim about the texture refused 5 of AV1SW's 11 kernels when each was
-             * bound the formats its own metadata asks for, measured with
-             * air_metal_test: every one of the _Unorm kernels, whose destination is
-             * half, and for binding a float format to what was taken for an integer
-             * shader -- the opposite of what Apple declared.
+             * bits, the bound image's format decides the conversion" (air_intrinsics.c
+             * derives image_store's .src_type from the stored value's AIR type, so
+             * slot_shapes only records element types for sampled textures). Reading an
+             * image_store's raw src_type as a claim about the texture refused 5 of
+             * AV1SW's 11 kernels when each was bound the formats its own metadata asks
+             * for, measured with air_metal_test.
              *
              * The shape (dim, array) is a different matter and is taken from either,
              * because an image intrinsic's image_dim does say which texture it is.
@@ -5511,6 +5601,8 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (t && image_view_level(r, bindings, table, table_count, t, name, &level, why,
                                    why_size) != 0)
             return -1;
+         if (t && r->write)
+            rwa_texture_clear_if_uninit(t);
          unsigned abs_level = t->first_level + level;
          images[r->index] = (struct pipe_image_view){
             .resource = t->res,
@@ -5762,6 +5854,13 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       fb.zsbuf.level = depth->first_level;
       fb.zsbuf.first_layer = fb.zsbuf.last_layer = depth->first_layer;
    }
+   for (unsigned i = 0; i < color_count && i < 8u; i++) {
+      struct rwa_texture *ct = color[i];
+      if (ct && !rwa_texture_is_init(ct) &&
+          (ct->res->last_level > 0 || ct->res->array_size > 1 || ct->res->depth0 > 1)) {
+         rwa_texture_clear_if_uninit(ct);
+      }
+   }
    pipe->set_framebuffer_state(pipe, &fb);
    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
       if (!color[i] || !(clear_mask & (1u << i)))
@@ -5770,6 +5869,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       for (unsigned c = 0; c < 4; c++)
          one.f[c] = clear_colors[i][c];
       pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, NULL, &one, 0.0, 0);
+      rwa_texture_mark_init(color[i]);
    }
    unsigned zmask = 0;
    if (clear_depth && depth && format_has_depth(depth->res->format))
@@ -5824,12 +5924,20 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    unsigned d_level = dst->first_level + dst_level;
    u_box_3d(src_origin[0], src_origin[1], layer_or_z(src, src_slice, src_origin[2]),
             size[0], size[1], MAX2(size[2], 1u), &box);
+   struct pipe_box dst_box;
+   u_box_3d(dst_origin[0], dst_origin[1], layer_or_z(dst, dst_slice, dst_origin[2]),
+            size[0], size[1], MAX2(size[2], 1u), &dst_box);
+   bool dst_full = rwa_box_covers_full_tex(dst, d_level, &dst_box);
+   if (!dst_full)
+      rwa_texture_clear_if_uninit(dst);
    /* a multisample source into a one-sample destination is a resolve, which only a blit does */
    if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
        MAX2(src->res->nr_samples, 1) == MAX2(dst->res->nr_samples, 1)) {
       pipe->resource_copy_region(pipe, dst->res, d_level, dst_origin[0], dst_origin[1],
                                  layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
                                  s_level, &box);
+      if (dst_full)
+         rwa_texture_mark_init(dst);
       return 0;
    }
    struct pipe_blit_info blit = { 0 };
@@ -5840,11 +5948,12 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    blit.dst.resource = dst->res;
    blit.dst.format = df;
    blit.dst.level = d_level;
-   u_box_3d(dst_origin[0], dst_origin[1], layer_or_z(dst, dst_slice, dst_origin[2]),
-            size[0], size[1], MAX2(size[2], 1u), &blit.dst.box);
+   blit.dst.box = dst_box;
    blit.mask = PIPE_MASK_RGBA;
    blit.filter = PIPE_TEX_FILTER_NEAREST;
    pipe->blit(pipe, &blit);
+   if (dst_full)
+      rwa_texture_mark_init(dst);
    return 0;
 }
 
@@ -5904,9 +6013,14 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
       return -1;
    }
    if (to_texture) {
+      bool full = rwa_box_covers_full_tex(texture, abs_level, &box);
+      if (!full)
+         rwa_texture_clear_if_uninit(texture);
       pipe->texture_subdata(pipe, texture->res, abs_level, PIPE_MAP_WRITE, &box,
                             (const char *)buffer->map + offset, (unsigned)bytes_per_row,
                             (uintptr_t)bytes_per_image);
+      if (full)
+         rwa_texture_mark_init(texture);
       return 0;
    }
    struct pipe_transfer *xfer = NULL;
@@ -7571,6 +7685,7 @@ struct rwa_render {
     */
    void *vs_cso, *fs_cso;
    void *blend, *dsa, *rast, *rast_scissor, *velem;
+   unsigned color_write_masks;
    /* the raster states draws asked for beyond those two (cull, winding, fill, depth clamp and
     * bias: rwa_draw), made the first time each is asked for and kept, with the key they were
     * made from */
@@ -9213,6 +9328,7 @@ rwa_render_create(struct rwa_device *device,
    if (!blend_state_from_metal(shape, device->screen, &blend, &out.blend_enabled_mask,
                                &out.color_write_masks, why, why_size))
       goto fail;
+   render->color_write_masks = out.color_write_masks;
    render->blend = device->pipe->create_blend_state(device->pipe, &blend);
    /* The pipeline's own depth/stencil state, and it is the ZEROED one on purpose: it is
     * what a draw gets when the caller passes no rwa_depth_stencil, which is Metal's
@@ -9822,6 +9938,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       fb.zsbuf.level = draw->depth->first_level;
       fb.zsbuf.first_layer = fb.zsbuf.last_layer = draw->depth->first_layer;
    }
+   for (unsigned i = 0; i < draw->color_count && i < 8u; i++) {
+      struct rwa_texture *ct = draw->color[i];
+      if (ct && !rwa_texture_is_init(ct) &&
+          (ct->res->last_level > 0 || ct->res->array_size > 1 || ct->res->depth0 > 1)) {
+         rwa_texture_clear_if_uninit(ct);
+      }
+   }
    pipe->set_framebuffer_state(pipe, &fb);
 
    /* The viewport, and now its z as well. Gallium's window depth is
@@ -10023,6 +10146,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * mask, and a mask of nothing means no clear at all -- which is three load actions
     * of Load and the case where this does nothing.
     */
+   unsigned implicit_clear_mask = 0u;
    {
       union pipe_color_union clear;
       unsigned mask = 0;
@@ -10051,17 +10175,45 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
             for (unsigned c = 0; c < 4; c++)
                one.f[c] = draw->clear_colors[i][c];
             pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, NULL, &one, 0.0, 0);
+            rwa_texture_mark_init(draw->color[i]);
          }
       }
-      if (mask)
+      if (mask) {
          pipe->clear(pipe, mask, 0xffffffff, 0xff, NULL, &clear,
                      draw->clear_depth ? (double)*draw->clear_depth : 0.0,
                      draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
+         if (mask & PIPE_CLEAR_COLOR) {
+            for (unsigned i = 0; i < draw->color_count && i < 8; i++)
+               rwa_texture_mark_init(draw->color[i]);
+         }
+      }
+      for (unsigned i = 0; i < draw->color_count && i < 8; i++) {
+         struct rwa_texture *ct = draw->color[i];
+         if (!ct)
+            continue;
+         bool cleared = draw->clear_colors
+                           ? ((draw->clear_mask & (1u << i)) != 0u)
+                           : (draw->clear_color != NULL);
+         if (cleared)
+            continue;
+         if (!(draw->dont_care_mask & (1u << i))) {
+            if (!rwa_texture_is_init(ct)) {
+               static const union pipe_color_union zero = { 0 };
+               pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, NULL, &zero, 0.0, 0);
+               rwa_texture_mark_init(ct);
+               implicit_clear_mask |= (1u << i);
+            }
+         } else if (((render->color_write_masks >> (4u * i)) & 0xfu) != 0u) {
+            rwa_texture_mark_init(ct);
+         }
+      }
    }
    /* and what a framebuffer fetch reads of an attachment this draw cleared is the clear: its
     * copy, taken before the clear for binding, taken again now */
+   unsigned cleared_mask =
+      (draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0u) | implicit_clear_mask;
    for (unsigned i = 0; i < 8 && i < draw->color_count; i++) {
-      if (!fetch_views[i] || !((draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0) & (1u << i)))
+      if (!fetch_views[i] || !(cleared_mask & (1u << i)))
          continue;
       unsigned level = draw->color_level ? draw->color_level[i] : 0;
       pipe->resource_copy_region(pipe, fetch_views[i]->texture, 0, 0, 0, 0, draw->color[i]->res, level,

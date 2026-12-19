@@ -2997,6 +2997,7 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
       nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
       if (!coord)
          return false;
+      const struct air_value *val_op = in->operands[arg];
       nir_def *value = air_get_ssa(c, in->operands[arg++]);
       if (!value)
          return false;
@@ -3019,13 +3020,14 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          return air_error(c, "intrinsic: air.%s at a second mip level of an image taken out "
                              "of an array", n->part[0]);
       tex.binding = at;
+      nir_alu_type src_type = tex_dest_type(c, val_op->type, n);
       nir_image_store(&c->b, tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
                                        : nir_imm_int(&c->b, tex.binding),
                       nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),
                       nir_imm_int(&c->b, 0), nir_pad_vector(&c->b, value, 4),
                       nir_imm_int(&c->b, 0),
                       .image_dim = t.dim, .image_array = t.is_array,
-                      .src_type = dest_type);
+                      .src_type = src_type);
       return true;
    }
 
