@@ -17,7 +17,7 @@
 static usb_device_protocol *USB;
 static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
 static int download_ramdisk_append; /* ... "oem ramdisk append": after what is there (an image over 4 GB, in pieces) */
-static uint8_t *usb_rx_buf, *usb_tx_buf;
+static uint8_t *usb_rx_buf, *usb_rx_buf2, *usb_tx_buf;
 static int usb_connected;
 
 static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
@@ -94,6 +94,9 @@ usb_start(void)
 	    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
 		print("usb: no transfer buffers\n");
 		return 0;
+	}
+	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf2))) {
+		usb_rx_buf2 = NULL;
 	}
 	print("usb: started\n");
 	return 1;

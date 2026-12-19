@@ -202,24 +202,57 @@ fb_command(char *cmd)
 				uint64_t t0 = READ_SYSREG(CNTVCT_EL0), freq = READ_SYSREG(CNTFRQ_EL0);
 				uint64_t last_ui = t0, ui_step = freq / 4;
 				int show_bar = total >= (1ULL << 20) && freq > 0;
+				uint8_t *bufs[2] = { usb_rx_buf, usb_rx_buf2 };
+				int use_pp = (usb_rx_buf2 != NULL), cur = 0, pending = 0, send_err = 0;
 
 				if (show_bar) {
 					console_progress(0, total, 0);
 				}
-				while (got < total) {
+				if (use_pp) {
+					uint64_t first_want = total > USB_CHUNK ? USB_CHUNK : total;
+					if (EFI_ERROR(USB->send(USB_EP_OUT, first_want, bufs[0]))) {
+						send_err = 1;
+					} else {
+						pending = 1;
+					}
+				}
+				while (!send_err && got < total) {
 					uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
-					int64_t r = usb_rx_timeout(usb_rx_buf, want, 5000);
-					if (r <= 0) {
+					int64_t r;
+
+					if (pending) {
+						pending = 0;
+						r = usb_wait_timeout(USB_EP_OUT, 5000);
+					} else {
+						r = usb_rx_timeout(bufs[cur], want, 5000);
+					}
+					if (r <= 0 || (uint64_t)r > total - got) {
 						break;
 					}
-					memcpy(dest + got, usb_rx_buf, (size_t)r);
-					got += (uint64_t)r;
+					uint64_t next_got = got + (uint64_t)r;
+					if (use_pp && next_got < total) {
+						uint64_t next_want = total - next_got > USB_CHUNK ? USB_CHUNK : total - next_got;
+						if (EFI_ERROR(USB->send(USB_EP_OUT, next_want, bufs[cur ^ 1]))) {
+							send_err = 1;
+						} else {
+							pending = 1;
+						}
+					}
+					memcpy(dest + got, bufs[cur], (size_t)r);
+					got = next_got;
 					uint64_t now = READ_SYSREG(CNTVCT_EL0);
 					host_last_cmd = now;        /* (a host sending is a host there: the watchdog is petted) */
 					if (show_bar && now - last_ui >= ui_step) {
 						console_progress(got, total, ((now - t0) * 1000ULL) / freq);
 						last_ui = now;
 					}
+					if (use_pp) {
+						cur ^= 1;
+					}
+				}
+				if (pending && USB->abort_xfer != NULL) {
+					(void)USB->abort_xfer(USB_EP_OUT);
+					pending = 0;
 				}
 				if (show_bar) {
 					uint64_t now = READ_SYSREG(CNTVCT_EL0);
