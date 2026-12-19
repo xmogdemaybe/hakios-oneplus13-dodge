@@ -1478,6 +1478,7 @@ struct rwa_draw {
 	 * OneMinusBlendColor / BlendAlpha / OneMinusBlendAlpha.
 	 */
 	float blend_color[4];
+	unsigned dont_care_mask; /* bit i = 1 if colorAttachments[i].loadAction == MTLLoadActionDontCare */
 };
 
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,

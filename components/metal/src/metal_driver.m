@@ -448,6 +448,7 @@ struct rwa_draw {
 	unsigned depth_clamp;
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
 	float blend_color[4];
+	unsigned dont_care_mask; /* bit i = 1 if colorAttachments[i].loadAction == MTLLoadActionDontCare */
 };
 
 /*
@@ -1450,6 +1451,7 @@ rw_bisect_within(void)
 	unsigned colorLevel[8], colorSlice[8];  /* each attachment's mip level and slice */
 	float clearColor[8][4];
 	unsigned clearMask;
+	unsigned colorLoadAction[8];
 	BOOL clearOnly;                 /* a pass that drew nothing: its load actions alone */
 	BOOL clears;
 	/* the depth/stencil attachment of the pass, its two load actions and the state
@@ -6742,6 +6744,12 @@ rw_bisect_skipped_group(void)
 		    ? [work->samplers[i] mesaSamplerWithLodMin:work->samplerLod[i][0] max:work->samplerLod[i][1]]
 		    : [work->samplers[i] mesaSampler];
 	}
+	unsigned dont_care_mask = 0u;
+	for (unsigned i = 0; i < work->colorCount && i < 8u; i++) {
+		if (work->colorLoadAction[i] == 0u) {
+			dont_care_mask |= (1u << i);
+		}
+	}
 	struct rwa_draw draw = {
 		.color = color,
 		.color_count = work->colorCount,
@@ -6749,6 +6757,7 @@ rw_bisect_skipped_group(void)
 		.color_layer = work->colorSlice,
 		.clear_colors = work->clearColor,
 		.clear_mask = work->clearMask,
+		.dont_care_mask = dont_care_mask,
 		/* The depth attachment, its two load actions, the state that was bound and
 		 * the depth range of the viewport -- which is where the quad's own depth
 		 * comes from, the generated vertex stage putting every corner at clip z = 0
@@ -7091,6 +7100,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	unsigned _resolveLevel[8], _resolveSlice[8];
 	float _clearColor[8][4];
 	unsigned _clearMask;
+	unsigned _colorLoadAction[8];
 	BOOL _drew;                     /* a draw has been recorded in this pass */
 	id _indirect;                   /* the next draw's arguments are here (an indirect draw) */
 	NSUInteger _indirectOffset;
@@ -7147,6 +7157,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		_colorCount = i + 1;
 		_colorLevel[i] = (unsigned)[attachment level];
 		_colorSlice[i] = (unsigned)[attachment slice];
+		_colorLoadAction[i] = (unsigned)[attachment loadAction];
 		/*
 		 * A resolve is the one thing a multisample pass asks for that this driver
 		 * cannot do, and it is said out loud rather than ignored. The compiler
@@ -7432,6 +7443,7 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		work->color[i] = _color[i];
 		work->colorLevel[i] = _colorLevel[i];
 		work->colorSlice[i] = _colorSlice[i];
+		work->colorLoadAction[i] = _colorLoadAction[i];
 	}
 	work->clearMask = _clearMask;
 	memcpy(work->clearColor, _clearColor, sizeof(work->clearColor));
@@ -7493,6 +7505,9 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	/* the load actions happen once, before the pass's first draw: a later draw that cleared
 	 * again wiped everything drawn before it in the pass (black where it had drawn) */
 	_clearMask = 0;
+	for (unsigned i = 0; i < _colorCount; i++) {
+		_colorLoadAction[i] = 1u;
+	}
 	_clearsDepth = NO;
 	_clearsStencil = NO;
 	_drew = YES;
