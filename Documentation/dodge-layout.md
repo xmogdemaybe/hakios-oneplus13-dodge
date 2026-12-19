@@ -58,7 +58,7 @@ $WORKDIR/
 | **Сборка `root26-darwin.apfs`** | `METAL_GALLIUM=1 RC_JOBS=darwin/userland/rc.jobs.ssh GPU_FW=.../fw-gpu` (внутри `bin/dropbear`, `fw/gen80000_*`, `libhakios-air.dylib`, `HakiosMetal`) | `RC_JOBS=darwin/userland/rc.jobs.ssh` (или `SHARE=1` в CI без SSH) |
 | **Сборка системного образа** | `mkimage26.py --prune --metal .../system26-prune-metal.apfs` | `mkimage26.py --prune .../system26-prune.apfs` |
 | **Файл в `$FB stage`** | `system26-prune-metal.apfs` | `system26-prune.apfs` |
-| **Ключевые флаги `--cmdline`** | `gpu=0 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_secure_preflight=4 adreno8_watch=2 adreno8_speed=6 gpu_coherent=1 metal=1 metal_profile=1 metal_skip=none caenv=CA_DISABLE_INLINE_SDFS=1` | `gpu=0` (без `adreno8*` и `metal*`) |
+| **Ключевые флаги `--cmdline`** | `gpu=0 gpu_keep=1 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_secure_preflight=4 adreno8_watch=2 adreno8_speed=6 gpu_coherent=1 metal=1 metal_profile=1 metal_skip=none caenv=CA_DISABLE_INLINE_SDFS=1` | `gpu=0` (без `adreno8*` и `metal*`) |
 | **CI-артефакт (`./run.sh`)** | Собирается по умолчанию в `build.yml` (`common`, `SHARE=1`, без SSH и приватных BT-блобов 3 Мбод) | Доступен через `workflow_dispatch` (`gpu_mode=gpu0`) |
 
 ---

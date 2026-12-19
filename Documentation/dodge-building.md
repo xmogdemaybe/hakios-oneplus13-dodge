@@ -173,7 +173,7 @@ python3 $WORKDIR/hakios-xnu-kernel/arch/arm64/boot/mkpayload.py \
   kernel=$WORKDIR/xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 \
   ramdisk=$WORKDIR/ios26/root26-darwin.apfs \
   wififw=$WORKDIR/hakios_devices_dodge/fw-wifi/combined.bin \
-  --cmdline "rd=md0 hv_wdt_pet=1 loader_return_after=240 epoch=$(date +%s) cpus=8 gpu=0 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_secure_preflight=4 adreno8_watch=2 adreno8_speed=6 gpu_coherent=1 metal=1 metal_profile=1 metal_skip=none caenv=CA_DISABLE_INLINE_SDFS=1 touchscreen=1 buttons=1 buttons_swap=1 haptic=4 haptic_tap_ms=9 slider=1 slider_power=1 slider_probe=1 cpufreq=0 wifi=1 adsp=0 batt_dsp=4 batt_dsp_wait=0 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2 -v"
+  --cmdline "rd=md0 hv_wdt_pet=1 loader_return_after=240 epoch=$(date +%s) cpus=8 gpu=0 gpu_keep=1 adreno8=23 adreno8_keep=1 adreno8_return=0 adreno8_secure_preflight=4 adreno8_watch=2 adreno8_speed=6 gpu_coherent=1 metal=1 metal_profile=1 metal_skip=none caenv=CA_DISABLE_INLINE_SDFS=1 touchscreen=1 buttons=1 buttons_swap=1 haptic=4 haptic_tap_ms=9 slider=1 slider_power=1 slider_probe=1 cpufreq=0 wifi=1 adsp=0 batt_dsp=4 batt_dsp_wait=0 sound=0 cam=0 var_apfs=1 launchd_unsecure_cache=1 sb_delay=8 backlight=2 -v"
 
 $FB boot $WORKDIR/hakios-xnu-kernel/build/dodge-boot.img
 sleep 5

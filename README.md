@@ -10,8 +10,8 @@
 
 ## Кратко о текущем состоянии
 
-- **Железо:** 8 ядер CPU, `~9.0 GiB` RAM без `ARM_LARGE_MEMORY`, **GPU Adreno 830 + Metal** (Mesa 26.2.5 `fd6`/`ir3` + `air` + `HakiosMetal`, `45–60 FPS`, `0` гонок и таймаутов HFI), дисплей `1440×3168` + аппаратная подсветка DCS `0x51`, тачскрин Synaptics S3910 (переживает сон/пробуждение), кнопки SPMI v7, вибромотор `PMIH010x`, алерт-слайдер `AK09970` (Ring / Silent / DND HUD), аудио **AudioReach + `AW88230`** (стартовая громкость `0%`).
-- **Сеть, Bluetooth и система:** Wi-Fi `WCN7850` (`ath12k.o` + автоподъём за ~`0.16 с`), **Bluetooth `WCN7850` / Brahma v2.0** (UART SE14 H4, A2DP + кнопки громкости без заиканий; приватных блобов прошивок в репозитории нет — изначально собирается версия без поддержки `3` Мбод, за билдом с поддержкой `3` Мбод обращайтесь в Telegram владельца репозитория), Dropbear SSH/SCP по Wi-Fi, батарея / ADSP (`batt_dsp=4` + `ChargerData`), стабильные Safari / Настройки / Библиотека приложений, загрузчик `xnuloader` с неблокирующим SPMI-меню (`Reboot to Android` / `Reset USB`), перерисовкой экрана и авто-восстановлением USB после возврата из XNU (`oem logdump`).
+- **Железо:** 8 ядер CPU, `~9.0 GiB` RAM без `ARM_LARGE_MEMORY`, **GPU Adreno 830 + Metal** (Mesa 26.2.5 `fd6`/`ir3` + `air` + `HakiosMetal`, `45–60 FPS`, `0` гонок и таймаутов HFI, YCbCr `500`/`540` shadow, фикс unaligned SSBO `compute_average_luma`), дисплей `1440×3168` + аппаратная подсветка DCS `0x51`, тачскрин Synaptics S3910 (переживает сон/пробуждение), кнопки SPMI v7, вибромотор `PMIH010x`, алерт-слайдер `AK09970` (Ring / Silent / DND HUD), аудио **AudioReach + `AW88230`** (стартовая громкость `0%`).
+- **Сеть, Bluetooth и система:** Wi-Fi `WCN7850` (`ath12k.o` + автоподъём за ~`0.16 с`), **Bluetooth `WCN7850` / Brahma v2.0** (UART SE14 H4, A2DP + кнопки громкости без заиканий; приватных блобов прошивок в репозитории нет — изначально собирается версия без поддержки `3` Мбод, за билдом с поддержкой `3` Мбод обращайтесь в Telegram владельца репозитория), Dropbear SSH/SCP по Wi-Fi, батарея / ADSP (`batt_dsp=4` + `ChargerData`), стабильные Safari / Настройки / Библиотека приложений, загрузчик `xnuloader` с неблокирующим SPMI-меню (`Reboot to Android` / `Reset USB`), перерисовкой экрана, авто-восстановлением USB после возврата из XNU (`oem logdump`) и ping-pong двойной буферизацией загрузки по USB (`3202 MiB` за `9.559 с`, `335 MiB/s`, `1.78×`).
 
 ---
 
@@ -29,7 +29,7 @@
 
 - `dodge-ios26-23G90-stage1-8core` (`ca8fa8a4`) — Stage 1 (8 ядер, дисплей/подсветка, тач, кнопки, `SpringBoard`).
 - `dodge-ios26-23G90-stage2-wifi-ssh` (`475f93b4`) — Stage 2 + 3 (Wi-Fi `WCN7850`/`ath12k` + авто-bringup + SSH).
-- `common` — основная ветка: `~9.0 GiB` RAM, GPU Adreno 830 + Metal (Mesa 26.2.5 + `HakiosMetal`, `45–60 FPS`), Battery / ADSP (`batt_dsp=4`, `ChargerData`), Хаптик (`PMIH010x`, `haptic=4`), Алерт-слайдер (`AK09970`, `slider=1 slider_power=1`), Аудио (`AudioReach` + `AW88230`), Bluetooth (`WCN7850` / Brahma v2.0 A2DP), `v3-peer0-fix` для Wi-Fi и обновлённый `xnuloader` (таймауты USB, WDT, авто-`usb_reinit()`, SPMI-меню).
+- `common` — основная ветка: `~9.0 GiB` RAM, GPU Adreno 830 + Metal (Mesa 26.2.5 + `HakiosMetal`, `45–60 FPS`, null-`zsbuf`/YCbCr `500`/`540`, `gpu_cached`/`gpu_coherent`, GPU-копия unaligned RO SSBO, `LoadActionLoad` zero-clear + `write_texture_2d` `src_type`), Battery / ADSP (`batt_dsp=4`, `ChargerData`), Хаптик (`PMIH010x`, `haptic=4`), Алерт-слайдер (`AK09970`, `slider=1 slider_power=1`), Аудио (`AudioReach` + `AW88230`), Bluetooth (`WCN7850` / Brahma v2.0 A2DP), `v3-peer0-fix` для Wi-Fi и обновлённый `xnuloader` (таймауты USB, WDT, авто-`usb_reinit()`, SPMI-меню, ping-pong double-buffer download `335 MiB/s`).
 - Подробности оригинального проекта HakiOS см. в [Documentation/README.md](Documentation/README.md) и [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Лицензия
