@@ -216,7 +216,7 @@ ssh -i "$WORKDIR/ssh/id_phone" root@IP_ТЕЛЕФОНА
 scp -O -i "$WORKDIR/ssh/id_phone" /локальный/файл root@IP_ТЕЛЕФОНА:/var/tmp/
 ```
 
-Снятие лога и возврат в Android (после срабатывания `loader_return_after` `xnuloader` сам перерисует экран с SPMI-меню `Reboot to Android` / `Reset USB` и при ошибках USB автоматически выполнит `usb_reinit()`):
+Снятие лога и возврат в Android (после срабатывания `loader_return_after` `xnuloader` сам перерисует экран с SPMI-меню `Reboot to Android` / `Reset USB`, при ошибках USB автоматически выполнит `usb_reinit()`, а `download:` использует ping-pong двойную буферизацию до `~335 MiB/s`):
 ```fish
 $FB oem logdump
 $FB get_staged $WORKDIR/logs/ios26_runN.log

@@ -34,7 +34,7 @@ $WORKDIR/
 │   ├── DeviceTree.bin          #   DTB для упаковки в dodge-boot.img
 │   ├── jobs26/                 #   LaunchDaemons
 │   ├── obj-ssh/                #   Отдельный каталог сборки SSH (dropbear + mksh + scp)
-│   ├── root26-darwin.apfs      #   Рамдиск userland (~5.0 MiB с Metal+SSH)
+│   ├── root26-darwin.apfs      #   Рамдиск userland (~6.4 MiB с Metal+SSH)
 │   ├── system26-prune-metal.apfs  # Системный образ для GPU/Metal (~3.2 GiB, --prune --metal)
 │   └── system26-prune.apfs     #   Системный образ для софт-рендера gpu=0 (~3.05 GiB, --prune)
 ├── ssh/                        # Локальные SSH-ключи Ed25519 (вне git)
