@@ -106,10 +106,33 @@ shapesOf(CALayer *layer)
 /* (the most pixels a picture is drawn with, 16 M: 64 MB of it; a layer larger than that is left as it is) */
 #define PICTURE_MAX (16.0 * 1024 * 1024)
 
+static CGImageRef
+customWallpaper(void)
+{
+	static int loaded;
+	static CGImageRef img;
+
+	if (!loaded) {
+		loaded = 1;
+		CGDataProviderRef prov = CGDataProviderCreateWithFilename("/hakios/wallpaper.jpg");
+		if (prov != NULL) {
+			img = CGImageCreateWithJPEGDataProvider(prov, NULL, true, kCGRenderingIntentDefault);
+			CGDataProviderRelease(prov);
+			if (img != NULL) {
+				say([NSString stringWithFormat:@"hakios: wallpaper: loaded /hakios/wallpaper.jpg (%zux%zu)",
+					 CGImageGetWidth(img), CGImageGetHeight(img)]);
+			}
+		}
+	}
+	return img;
+}
+
 static unsigned
-picture(CALayer *layer, unsigned depth)
+picture(CALayer *layer, unsigned depth, BOOL isForeground)
 {
 	static NSMapTable *drawn;
+	static CGImageRef wpRendered;
+	static size_t wpW, wpH;
 	unsigned shapes = 0, made = 0;
 	CGFloat scale = 0;
 
@@ -119,6 +142,102 @@ picture(CALayer *layer, unsigned depth)
 	if (drawn == nil) drawn = [[NSMapTable weakToStrongObjectsMapTable] retain];
 	for (CALayer *s in [layer sublayers]) {
 		if ([s isKindOfClass:[CAShapeLayer class]]) shapes++, scale = MAX(scale, [s contentsScale]);
+	}
+	CGImageRef wp = shapes >= 2 ? customWallpaper() : NULL;
+	if (wp != NULL) {
+		if (isForeground) {
+			const BOOL needClear = ([layer contents] != nil) || [layer shouldRasterize];
+			BOOL needHide = NO;
+			for (CALayer *s in [layer sublayers]) {
+				if ([s isKindOfClass:[CAShapeLayer class]] && ![s isHidden]) {
+					needHide = YES;
+					break;
+				}
+			}
+			if (needClear || needHide) {
+				[CATransaction begin];
+				[CATransaction setDisableActions:YES];
+				if (needClear) {
+					[layer setShouldRasterize:NO];
+					[layer setContents:nil];
+				}
+				if (needHide) {
+					for (CALayer *s in [layer sublayers]) {
+						if ([s isKindOfClass:[CAShapeLayer class]] && ![s isHidden]) [s setHidden:YES];
+					}
+				}
+				[CATransaction commit];
+				if (needClear) {
+					say([NSString stringWithFormat:@"hakios: wallpaper: cleared foreground overlay layer %.0fx%.0f (%u shapes hidden)",
+						 [layer bounds].size.width, [layer bounds].size.height, shapes]);
+				}
+			}
+			for (CALayer *s in [layer sublayers]) made += picture(s, depth + 1, isForeground);
+			return made;
+		}
+		const CGRect b = [layer bounds];
+		const CGFloat k = scale > 0 ? scale : 2;
+		const double fw = ceil(b.size.width * k), fh = ceil(b.size.height * k);
+		const BOOL fits = isfinite(fw) && isfinite(fh) && fw > 0 && fh > 0 && fw * fh <= PICTURE_MAX;
+		const size_t w = fits ? (size_t)fw : 0, h = fits ? (size_t)fh : 0;
+
+		if (w && h) {
+			if (wpRendered == NULL || w != wpW || h != wpH) {
+				CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+				CGContextRef cx = CGBitmapContextCreate(NULL, w, h, 8, 0, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+				CGColorSpaceRelease(rgb);
+				if (cx != NULL) {
+					const CGFloat iw = (CGFloat)CGImageGetWidth(wp);
+					const CGFloat ih = (CGFloat)CGImageGetHeight(wp);
+					const CGFloat s = MAX((CGFloat)w / iw, (CGFloat)h / ih);
+					const CGFloat dw = iw * s, dh = ih * s;
+					const CGRect dst = CGRectMake(((CGFloat)w - dw) * 0.5, ((CGFloat)h - dh) * 0.5, dw, dh);
+
+					CGContextDrawImage(cx, dst, wp);
+					CGImageRef image = CGBitmapContextCreateImage(cx);
+					CGContextRelease(cx);
+					if (image != NULL) {
+						if (wpRendered != NULL) CGImageRelease(wpRendered);
+						wpRendered = image;
+						wpW = w;
+						wpH = h;
+						say([NSString stringWithFormat:@"hakios: wallpaper: cached /hakios/wallpaper.jpg as %zux%zu", w, h]);
+					}
+				}
+			}
+			if (wpRendered != NULL) {
+				const BOOL needSet = ([layer contents] != (__bridge id)wpRendered) || ([layer contentsScale] != k) || (w != wpW || h != wpH) || [layer shouldRasterize];
+				BOOL needHide = NO;
+				for (CALayer *s in [layer sublayers]) {
+					if ([s isKindOfClass:[CAShapeLayer class]] && ![s isHidden]) {
+						needHide = YES;
+						break;
+					}
+				}
+				if (needSet || needHide) {
+					[CATransaction begin];
+					[CATransaction setDisableActions:YES];
+					if (needSet) {
+						[layer setShouldRasterize:NO];
+						[layer setContents:(__bridge id)wpRendered];
+						[layer setContentsScale:k];
+					}
+					if (needHide) {
+						for (CALayer *s in [layer sublayers]) {
+							if ([s isKindOfClass:[CAShapeLayer class]] && ![s isHidden]) [s setHidden:YES];
+						}
+					}
+					[CATransaction commit];
+					if (needSet) {
+						made++;
+						say([NSString stringWithFormat:@"hakios: wallpaper: applied /hakios/wallpaper.jpg to %.0fx%.0f layer as %zux%zu (%u shapes hidden)",
+							 b.size.width, b.size.height, w, h, shapes]);
+					}
+				}
+			}
+		}
+		for (CALayer *s in [layer sublayers]) made += picture(s, depth + 1, isForeground);
+		return made;
 	}
 	NSString *sig = shapes >= 2 ? shapesOf(layer) : nil;
 	NSString *had = [drawn objectForKey:layer];
@@ -181,7 +300,7 @@ picture(CALayer *layer, unsigned depth)
 				 b.size.width, b.size.height, w, h]);
 		}
 	}
-	for (CALayer *s in [layer sublayers]) made += picture(s, depth + 1);
+	for (CALayer *s in [layer sublayers]) made += picture(s, depth + 1, isForeground);
 	return made;
 }
 
@@ -192,10 +311,24 @@ look(void)
 	SEL all = NSSelectorFromString(@"allWindowsIncludingInternalWindows:onlyVisibleWindows:");
 
 	NSMutableArray *roots = [NSMutableArray array];
+	NSMutableArray *rootFg = [NSMutableArray array];
 
 	if (window != Nil && [window respondsToSelector:all]) {
 		for (id w in ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(window, all, YES, NO)) {
-			if ([w layer] != nil) [roots addObject:[w layer]];
+			CALayer *l = [w layer];
+			if (l != nil) {
+				float ctxLevel = 0;
+				BOOL hasCtx = NO;
+				id ctx = [l context];
+				if (ctx != nil && [ctx respondsToSelector:@selector(level)]) {
+					ctxLevel = ((float (*)(id, SEL))objc_msgSend)(ctx, @selector(level));
+					hasCtx = YES;
+				}
+				CGFloat winLevel = [w respondsToSelector:@selector(windowLevel)] ? ((CGFloat (*)(id, SEL))objc_msgSend)(w, @selector(windowLevel)) : 0;
+				BOOL isForeground = (hasCtx ? (ctxLevel >= 0.0f) : (winLevel >= 0.0)) || (winLevel > 0.0);
+				[roots addObject:l];
+				[rootFg addObject:@(isForeground)];
+			}
 		}
 	}
 	/* ... and every layer tree this process hands the window server outside a window: the poster's second instance draws
@@ -205,7 +338,11 @@ look(void)
 	if (context != Nil && [context respondsToSelector:contexts]) {
 		for (id c in ((id (*)(id, SEL))objc_msgSend)(context, contexts)) {
 			CALayer *l = [c respondsToSelector:@selector(layer)] ? ((CALayer * (*)(id, SEL))objc_msgSend)(c, @selector(layer)) : nil;
-			if (l != nil && ![roots containsObject:l]) [roots addObject:l];
+			if (l != nil && ![roots containsObject:l]) {
+				float ctxLevel = [c respondsToSelector:@selector(level)] ? ((float (*)(id, SEL))objc_msgSend)(c, @selector(level)) : 0;
+				[roots addObject:l];
+				[rootFg addObject:@(ctxLevel >= 0.0f)];
+			}
 		}
 	}
 	/* (what was found, said when it changes: how many trees, and each layer with shape layers under it) */
@@ -229,9 +366,10 @@ look(void)
 			say([NSString stringWithFormat:@"hakios: wallpaper: %s[%d]: %@", getprogname(), getpid(), now]);
 		}
 	}
-	for (CALayer *l in roots) {
+	for (NSUInteger i = 0; i < [roots count]; i++) {
+		CALayer *l = [roots objectAtIndex:i];
 		if (mode() == 2) {
-			picture(l, 0);
+			picture(l, 0, [[rootFg objectAtIndex:i] boolValue]);
 		} else {
 			rasterize(l, 0);
 		}

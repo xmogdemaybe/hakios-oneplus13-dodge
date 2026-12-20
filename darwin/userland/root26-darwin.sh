@@ -152,6 +152,12 @@ if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
 	echo "  Metal: $(ls "$SEED"/*.stage | wc -l) compiled stages from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
 cp "$OBJ"/*.dylib "$T/lib/"
+# Optional custom static wallpaper (components/wallpaper/inject_wallpaper.m loads /hakios/wallpaper.jpg when present).
+if [ -n "${CUSTOM_WALLPAPER:-}" ] && [ -f "$CUSTOM_WALLPAPER" ]; then
+	cp "$CUSTOM_WALLPAPER" "$T/wallpaper.jpg"
+	chmod 644 "$T/wallpaper.jpg"
+	echo "  wallpaper: $CUSTOM_WALLPAPER -> /hakios/wallpaper.jpg ($(wc -c < "$T/wallpaper.jpg") B)"
+fi
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
