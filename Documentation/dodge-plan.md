@@ -10,12 +10,11 @@ This roadmap tracks verified milestones and prioritized next steps for the OnePl
 - **SM8750 TSENS v2 and SCMI 4.0 cap (`f99fc9c3`):** Adds SM8750 TSENS v2 thermal zone reporting and SCMI 4.0 performance capping via `scmi_perf=2 scmi_perf_mhz=2500 thermal=2`.
 - **Direct zero-copy scanout (`2f5e81c8`):** Adds `dodge_direct=1/2` zero-copy display scanout bypassing redundant framebuffer copies.
 - **Symmetric Status Bar alignment (`6b976539`):** Replaces the inactive CenterX constraint in DynamicSplit `SquishyLayout` horizontal regions with leading and trailing anchors pinned at `+/- 30.0 pt`, verified visually and via `ios26_sb_fix_v4.log` (`12` `applied#`, `0` skips/crashes, clean quiesce).
+- **Phantom home-exit / delayed swipe fix (`253cde75`):** Removes the delayed `rwtouch` swipe from `darwin/userland/rc.jobs.ssh`, updates `EDGE_SIDE`/`EDGE_TOP`/`EDGE_BOTTOM` in `userland/userland/src/inject.c` to `480x1056 pt`, and adds EE0 SPMI owner/bounds checks, RPMh locking, and decode/bringup guards in `drivers/board/synaptics.c` (`ios26_touch_v1.log`, `payload-touch-v2.bin`).
 
 ## P1 — Functional & UI Bugs
 
-- **Phantom home-exit gesture:** Investigate unintended exits to the Home Screen during normal touch interaction by auditing `EDGE_BOTTOM` handling in `userland/userland/src/inject.c` and touch classification (`cls`) in `drivers/board/synaptics.c`, together with spontaneous app minimization symptoms.
 - **`Stripe` wallpaper Lock Screen crop/offset:** Fix `components/wallpaper/inject_wallpaper.m` so `renderInContext:` accounts for layer transforms instead of cropping to model-layer `bounds` and stops permanently hiding `CAShapeLayer` instances.
-- **Empty Control Center:** Diagnose why Control Center opens empty on `23G90` and verify whether missing modules, pruned assets, or Metal/AIR rendering failures are responsible.
 - **Alert slider / Settings bell UI race:** Fix the race condition where toggling the physical alert slider back to Ring while Settings is animating a prior Silent transition allows the delayed animation to overwrite the final state.
 
 ## P2 — Power, Thermals & 60 FPS Pacing
@@ -42,7 +41,6 @@ Legacy files over `1200` lines MUST follow the mandatory **Audit -> Plan -> Migr
 Evaluate and selectively port SM8750-compatible components from donor forks (including Redmi K90 `annibale`) strictly one component at a time after checking board device trees and firmware compatibility:
 
 - **Dynamic Island feasibility audit:** Check whether the `dodge` hole-punch geometry and `23G90` `DynamicSplit` layout can support Dynamic Island presentation cleanly without clipping.
-- **Today View widgets:** Determine which pruned provider apps or extensions are required to eliminate blank white widget cards under `--prune`.
 - **Selective SM8750 donor ports:** Evaluate OpenGL ES 3.0, Iris VideoToolbox hardware decode/encode, 120 Hz double-buffer scanout with `fb_overlay=1`, `12 GiB` GPU VA space, and targeted AIR/Metal correctness fixes.
 
 ## P5 — UFS & Persistent Storage

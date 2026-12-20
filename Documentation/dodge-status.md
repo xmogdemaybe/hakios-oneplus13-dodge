@@ -15,7 +15,7 @@
 | **GPU Adreno 830 + Metal (`adreno8=23 metal=1`)** | Работает (`common`) | `drivers/board/adreno8/` + Mesa 26.2.5 (`fd6`/`ir3` + `air`, `components/metal/tools/mesa26/a830.patch`) + `HakiosMetal`: аппаратно ускоренный UI (`45–60 FPS`), стабильные Safari / Настройки / Библиотека приложений, `0` гонок и таймаутов HFI (`logs/ios26_metal_gpu_final.log`), null-`zsbuf` DSA guard + YCbCr `500`/`540` shadow для видео, выровненные атрибуты кэша CPU/SMMU (`gpu_cached`/`gpu_coherent`), GPU-копия unaligned RO SSBO (фикс мигания Liquid Glass), zero-clear `MTLLoadActionLoad` + `write_texture_2d` `src_type`, дефолтный `.line_width = 1.0f` (`3faeb415`), неблокирующий `rwa_flush()` (`342ec13a`), `MiniAppleARMBacklight` (`1b54dd33`), разделённый `MiniIOMobileFramebuffer` (`4699f0d2`), direct zero-copy scanout (`dodge_direct=1/2`, `2f5e81c8`) |
 | **CPU / Термал / `arm64e`** | Работает (`common`) | `arm64e` CPUID по умолчанию (`CPU_ARCH_ARMv8E`, фолбэк `arm64e=0`, `3b6ea9ef`), SM8750 TSENS v2 термальные зоны и SCMI 4.0 лимит частоты (`scmi_perf=2 scmi_perf_mhz=2500 thermal=2`, `f99fc9c3`) |
 | **Статус-бар (`DynamicSplit`)** | Работает (`common`) | `components/statusbar/inject_statusbar.c` + `inject_statusbar_squishy.inc` (`6b976539`): симметричное выравнивание левой и правой зон на `+/- 30.0 pt` (`ios26_sb_fix_v4.log`: `12` `applied#`, `0` skips/crashes, чистый quiesce) |
-| **Тачскрин** | Работает | Synaptics S3910 (SPI SE4 CS 0), `0` битых отчётов (`bad=0`), переживает сон/пробуждение экрана |
+| **Тачскрин** | Работает | Synaptics S3910 (SPI SE4 CS 0), `0` битых отчётов (`bad=0`), переживает сон/пробуждение экрана; `253cde75`: убран отложенный `rwtouch` свайп из `rc.jobs.ssh`, `EDGE_*` в `inject.c` подогнаны под `480×1056 pt`, добавлены проверки SPMI EE0/RPMh/decode в `synaptics.c` |
 | **Кнопки** | Работает | SPMI v7 (`channel 581` PON, `channel 610` GPIO6, `buttons_swap=1`), `0` ошибок при одновременной работе с тачем |
 | **iOS 26 UI (`SpringBoard` / `backboardd`)** | Работает | `system26-prune-metal.apfs` (`--prune --metal`, или `system26-prune.apfs` `3.05 GiB` для `gpu=0`), патчи `inject*.c` под `23G90`, `0` крашей `backboardd`, стабильные Safari / Настройки / Библиотека приложений |
 | **Wi-Fi (`WCN7850` / `peach_v2`)** | Работает | `ath12k.o` (`v3-peer0-fix` в `kernel/ath12k/build.sh`) + `mhi` lease handoff; автоматический bring-up в `oem run` за ~`0.16 с` (`wififw`), iOS 26 `908`-байтный `ASSOCIATE`, прерывание скана при Join, автоподключение через `fw/network`, DHCP (`en0`), проверен трафик в Safari и переподключение через Настройки (`2.4 ГГц`) |
@@ -29,11 +29,12 @@
 
 ---
 
-## 2. Известные проблемы (Known Issues — `common` / GPU Metal)
+## 2. Известные проблемы (Known Issues — `common` `253cde75` / GPU Metal)
 
 Ниже перечислены известные визуальные артефакты текущего GPU/Metal-среза (запланированы на следующий полировочный этап):
 
-- Пустые белые карточки виджетов в Today View при сборке образа с флагом `--prune` (из-за вырезанных приложений-провайдеров в `PRUNED_APPS`). (Белые SF Symbols в **Настройках** починены в `4583c29b`; контур батареи в статус-баре, колокольчик в Ringer HUD / Настройках и контролы видео в Safari — в `3faeb415`.)
+- Кроп/сдвиг полос обоев `Stripe` на экране блокировки (`components/wallpaper/inject_wallpaper.m`). (Белые SF Symbols в **Настройках** починены в `4583c29b`; контур батареи в статус-баре, колокольчик в Ringer HUD / Настройках и контролы видео в Safari — в `3faeb415`.)
+- Гонка анимации колокольчика при быстром переключении алерт-слайдера (Ring ↔ Silent) в `Settings`.
 
 ---
 
