@@ -176,6 +176,10 @@ F:	drivers/iokit/BoardGPU.cpp
 F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
+F:	drivers/iokit/MiniFramebufferFlip.inc
+F:	drivers/iokit/MiniFramebufferRows.inc
+F:	drivers/iokit/MiniFramebufferPresent.inc
+F:	drivers/iokit/MiniFramebufferUserClient.inc
 F:	components/metal/
 T:	workbench/adreno_driver_test.c
 T:	workbench/board_test.c
