@@ -40,6 +40,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOKernelReporters.h>
 
+#include "MiniDrivers.h"
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
@@ -613,6 +614,12 @@ public:
 	bool            fRecWrapped;            /* (rec_ring) the memory has been full once: frames go over the oldest */
 
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+	/* CoreBrightness's IOMFBBrightnessLevel goes to the backlight (MiniAppleARMBacklight.cpp); anything else is refused, as without this */
+	virtual IOReturn
+	setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE
+	{
+		return MiniAppleARMBacklightFramebufferProperties(properties);
+	}
 	void publishModes(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);

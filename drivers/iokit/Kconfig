@@ -6,6 +6,11 @@ config IOKIT_FRAMEBUFFER
 	help
 	  IOMobileFramebuffer: the display, swaps, refreshes, scaling to the panel (MiniIOMobileFramebuffer.cpp).
 
+config IOKIT_BACKLIGHT
+	def_bool BACKLIGHT
+	help
+	  AppleARMBacklight: the service CoreBrightness sets the display's brightness through (MiniAppleARMBacklight.cpp).
+
 config IOKIT_SURFACE
 	def_bool y
 	help

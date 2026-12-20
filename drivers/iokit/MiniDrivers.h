@@ -5,6 +5,7 @@
  *
  *   MiniIOSurface.cpp              IOSurface: pixel buffers shared between processes
  *   MiniIOMobileFramebuffer.cpp    IOMobileFramebuffer: the display (the boot framebuffer)
+ *   MiniAppleARMBacklight.cpp      AppleARMBacklight: the display's brightness, as CoreBrightness sets it
  *   MiniAppleKeyStore.cpp          AppleKeyStore: the keybag of a device without a passcode
  *   MiniIONetworkStack.cpp         IONetworkStack: what configd's interface namer waits for
  *   MiniIOReport.cpp               IOReportHub: what libIOReport reads the drivers' reports through
@@ -16,6 +17,8 @@
 
 void MiniIOSurfaceStart(IOService * provider);
 void MiniIOMobileFramebufferStart(IOService * provider);
+void MiniAppleARMBacklightStart(IOService * provider);
+IOReturn MiniAppleARMBacklightFramebufferProperties(OSObject * properties);
 void MiniAppleKeyStoreStart(void);
 void MiniIONetworkStackStart(void);
 void MiniFairPlayStart(void);

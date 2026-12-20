@@ -47,6 +47,7 @@ K:	speaker-aw88261, mic-wcd938x, adsp; sound=, adsp=
 BACKLIGHT AND BRIGHTNESS
 F:	drivers/board/backlight.c
 F:	drivers/board/backlight_core.h
+F:	drivers/iokit/MiniAppleARMBacklight.cpp
 F:	components/brightness/
 T:	workbench/backlight_driver_test.c
 T:	workbench/backlight_test.c

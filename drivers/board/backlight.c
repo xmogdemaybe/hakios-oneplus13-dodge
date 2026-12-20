@@ -710,6 +710,39 @@ hakios_backlight_set_cap(uint32_t level)
 	}
 }
 
+/*
+ * For the display's IOKit service (iokit/Kernel/MiniAppleARMBacklight.cpp): is there a light to drive? The answer is the
+ * profile's (bl_choose(): the board and the boot-args, which does not wait for hakios_backlight_init()), so it can be asked
+ * before that has run: backlight=2 with a backend of dcs or soft. (A DCS panel hakios_backlight_init() then cannot start
+ * makes the service harmless, not wrong: nothing follows a level it is given.)
+ */
+bool
+hakios_backlight_is_active(void)
+{
+	bl_choose();
+	return mode >= 2 && profile.backend != BL_NONE;
+}
+
+/* ... the slider, 0 to 1000: what the hw.backlight.level sysctl does, without a lock (the thread reads it) */
+void
+hakios_backlight_set_level(uint32_t level)
+{
+	level = level > BL_LEVEL_MAX ? BL_LEVEL_MAX : level;
+	user_level = level;
+	if (automatic) {
+		auto_offset = (int32_t)level - (int32_t)bl_auto_level(ambient_mlx);
+	}
+	bl_poke();
+}
+
+/* ... and the display: 0 off, 1 on, 2 dimmed (hw.backlight.power) */
+void
+hakios_backlight_set_power(uint32_t power_state)
+{
+	power = power_state > 2 ? 1 : power_state;
+	bl_poke();
+}
+
 /* a light sensor's reading */
 void
 hakios_als_report(uint32_t millilux, const char *source)
