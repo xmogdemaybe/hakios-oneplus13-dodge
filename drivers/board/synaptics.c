@@ -19,6 +19,10 @@
 #include <sys/board/input.h>
 #include <sys/systm.h>
 #include "time.h"
+#include "log.h"
+
+extern void hakios_rpmh_lock(void);
+extern void hakios_rpmh_unlock(void);
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
@@ -47,12 +51,14 @@ s39_delay(unsigned us)
 #define S39_RSC_PA       0x16520000ULL /* apps rsc drv@2 */
 #define S39_DB_PA        0x81c60000ULL /* aop cmd-db */
 #define S39_SPMI_CORE_PA 0x0c400000ULL
+#define S39_SPMI_CNFG_PA 0x0c42d000ULL
 #define S39_SPMI_OBS_PA  0x0c440000ULL
 #define S39_SPMI_CHN_PA  0x0c500000ULL
+#define S39_SPMI_CHN_SZ  0x00400000ULL
 #define S39_MAX          2048
 
 struct s39_hw {
-	uintptr_t gpio, rsc, db, spmi_core, spmi_obs, spmi_chn;
+	uintptr_t gpio, rsc, db, spmi_core, spmi_cnfg, spmi_obs, spmi_chn;
 	uint32_t regulator, rsc_id, last_status, slot;
 	uint8_t header[4], data[S39_MAX + 3];
 	unsigned length;
@@ -178,14 +184,21 @@ s39_avdd(struct s39_hw *h, int *apid_out)
 	uintptr_t core = h->spmi_core;
 	unsigned cnt = s39_rd(core + 4) & 0x7ff;
 	int apid = -1;
-	for (unsigned i = 0; i < cnt && i < 900; i++) {
+	if (cnt == 0 || cnt > 1024) {
+		cnt = 1024;
+	}
+	for (unsigned i = 0; i < cnt; i++) {
 		uint32_t v = s39_rd(core + 0x2000 + 4 * i);
 		if (v && ((v >> 8) & 0xfff) == 0x98a) {
-			apid = (int)i;
-			break;
+			unsigned owner = s39_rd(h->spmi_cnfg + 4 * i) & 7;
+			if (owner == 0 && (uint64_t)(i + 1) * 0x1000ULL <= S39_SPMI_CHN_SZ) {
+				apid = (int)i;
+				break;
+			}
 		}
 	}
 	if (apid < 0) {
+		hakios_say("s3910: avdd gpio3(0x98a) EE0 channel not found\n");
 		return -1;
 	}
 	if (apid_out != NULL) {
@@ -211,8 +224,8 @@ s39_avdd(struct s39_hw *h, int *apid_out)
 			return -4;
 		}
 	}
-	printf("s3910: avdd gpio3(0x98a) real: 40=%02x 41=%02x 42=%02x 43=%02x 44=%02x 45=%02x 46=%02x\n",
-	    post[0], post[1], post[2], post[3], post[4], post[5], post[6]);
+	hakios_say("s3910: avdd gpio3(0x98a) apid=%d real: 40=%02x 41=%02x 42=%02x 43=%02x 44=%02x 45=%02x 46=%02x\n",
+	    apid, post[0], post[1], post[2], post[3], post[4], post[5], post[6]);
 	return (post[6] & 0x80) ? 0 : -5;
 }
 
@@ -286,14 +299,16 @@ s39_power(struct s39_hw *h)
 	/* ldo.b4 (VDD_IO 1.8V): voltage, enable, HPM */
 	uint32_t la[3] = { h->regulator + 0, h->regulator + 4, h->regulator + 8 };
 	uint32_t lv[3] = { 1800, 1, 4 };
+	hakios_rpmh_lock();
 	int rc = s39_tcs_vote(h, la, lv);
-	printf("s3910: vote ldo.b4 rc=%d status=%#x\n", rc, h->last_status);
+	hakios_rpmh_unlock();
+	hakios_say("s3910: vote ldo.b4 rc=%d status=%#x\n", rc, h->last_status);
 	if (rc) {
 		return rc;
 	}
 	rc = s39_avdd(h, &s39_avdd_apid);
 	if (rc) {
-		printf("s3910: avdd failed rc=%d\n", rc);
+		hakios_say("s3910: avdd failed rc=%d\n", rc);
 		return rc;
 	}
 	s39_delay(200000);
@@ -444,12 +459,12 @@ commit_obj(struct s39_obj cur, struct s39_obj objs[10], unsigned *mask, unsigned
 static int
 s39_decode_frame(const uint8_t *rep, unsigned rep_len, struct s39_obj objs[10], unsigned *mask)
 {
-	if (!rep_cfg_len) {
+	if (!rep_cfg_len || !fw_max_x || !fw_max_y) {
 		return -1;
 	}
 	unsigned rep_bits = rep_len * 8;
 	unsigned off = 0, num_active = 0, have_num = 0;
-	unsigned seen = 0, idx = 0, loop_next = 0, objects = 0;
+	unsigned seen = 0, idx = 0, loop_next = 0, objects = 0, loop_start_off = 0;
 	unsigned steps = 0, max_steps = rep_cfg_len * 16u + 16u;
 	struct s39_obj cur = { 0, 0, 0, 0 };
 	int cur_valid = 0;
@@ -464,16 +479,22 @@ s39_decode_frame(const uint8_t *rep, unsigned rep_len, struct s39_obj objs[10], 
 		case 0x01:
 		case 0x02:
 			loop_next = idx;
+			loop_start_off = off;
 			objects = 0;
 			cur_valid = 0;
 			break;
 		case 0x03:
 			if (cur_valid) {
 				commit_obj(cur, objs, mask, &seen);
+				memset(&cur, 0, sizeof(cur));
 				cur_valid = 0;
 			}
 			objects++;
+			if (objects >= 16 || off <= loop_start_off || off > rep_bits) {
+				goto done;
+			}
 			if ((have_num && objects < num_active) || (!have_num && off < rep_bits)) {
+				loop_start_off = off;
 				idx = loop_next;
 			}
 			break;
@@ -485,6 +506,9 @@ s39_decode_frame(const uint8_t *rep, unsigned rep_len, struct s39_obj objs[10], 
 				goto done;
 			}
 			unsigned bits = rep_cfg[idx++];
+			if (off + bits > rep_bits) {
+				goto done;
+			}
 			unsigned v = getbits(rep, rep_bits, off, bits);
 			switch (code) {
 			case 0x18: num_active = v; have_num = 1; break;
@@ -550,14 +574,20 @@ s39_bringup(struct s39_hw *h)
 	if (!fw_max_x) {
 		fw_max_x = s39_le16(h->data + 32);
 		fw_max_y = s39_le16(h->data + 34);
-		printf("s3910: app status=%#x max=%u,%u objs=%u cfgid=%.16s\n",
+		hakios_say("s3910: app status=%#x max=%u,%u objs=%u cfgid=%.16s\n",
 		    s39_le16(h->data + 2), fw_max_x, fw_max_y, s39_le16(h->data + 36), (const char *)h->data + 16);
+	}
+	if (!fw_max_x || !fw_max_y) {
+		return -3;
 	}
 	rc = s39_command(h, 0x25, 0, 0); /* GET_TOUCH_REPORT_CONFIG */
 	if (rc == 1 && h->length && h->length <= S39_MAX_CFG && !rep_cfg_len) {
 		rep_cfg_len = h->length;
 		memcpy(rep_cfg, h->data, rep_cfg_len);
-		printf("s3910: report config kept (%u bytes)\n", rep_cfg_len);
+		hakios_say("s3910: report config kept (%u bytes)\n", rep_cfg_len);
+	}
+	if (!rep_cfg_len) {
+		return -4;
 	}
 	{ uint8_t q[3] = { 0x01, 1, 0 }; (void)s39_command(h, 0x24, q, 3); }
 	{ uint8_t q[3] = { 0xd4, 0, 0 }; (void)s39_command(h, 0x24, q, 3); }
@@ -593,7 +623,7 @@ s39_stall_diag(struct s39_hw *h)
 static void
 s39_recover(struct s39_hw *h)
 {
-	printf("s3910: stream stalled -- recovering\n");
+	hakios_say("s3910: stream stalled -- recovering\n");
 	s39_stall_diag(h);
 	release_all();
 	s39_bus_init(h);
@@ -615,7 +645,7 @@ s39_recover(struct s39_hw *h)
 		}
 	}
 	if (s39_bringup(h)) {
-		printf("s3910: recovery bringup FAILED\n");
+		hakios_say("s3910: recovery bringup FAILED\n");
 	}
 }
 
@@ -630,14 +660,15 @@ s3910_thread(__unused void *arg, __unused wait_result_t wait)
 	h->rsc = ml_io_map(S39_RSC_PA, 0x10000);
 	h->db = ml_io_map_wcomb(S39_DB_PA, 0x20000);
 	h->spmi_core = ml_io_map(S39_SPMI_CORE_PA, 0x4000);
+	h->spmi_cnfg = ml_io_map(S39_SPMI_CNFG_PA, 0x4000);
 	h->spmi_obs = ml_io_map(S39_SPMI_OBS_PA, 0x10000);
-	h->spmi_chn = ml_io_map(S39_SPMI_CHN_PA, 0x400000);
-	if (!h->gpio || !h->rsc || !h->db || !h->spmi_core || !h->spmi_obs || !h->spmi_chn) {
+	h->spmi_chn = ml_io_map(S39_SPMI_CHN_PA, S39_SPMI_CHN_SZ);
+	if (!h->gpio || !h->rsc || !h->db || !h->spmi_core || !h->spmi_cnfg || !h->spmi_obs || !h->spmi_chn) {
 		goto failed;
 	}
 
 	rc = s39_power(h);
-	printf("s3910: power rc=%d RSC=%#x ldob4=%#x slot=%u status=%#x\n",
+	hakios_say("s3910: power rc=%d RSC=%#x ldob4=%#x slot=%u status=%#x\n",
 	    rc, h->rsc_id, h->regulator, h->slot, h->last_status);
 	if (rc) {
 		goto failed;
@@ -806,7 +837,7 @@ failed:
 	if (h->spmi_chn != 0 && s39_avdd_apid >= 0) {
 		(void)s39_chwn(h, s39_avdd_apid, 0, 0x46, 0x00);
 	}
-	printf("s3910: stopped rc=%d header=%02x %02x %02x %02x\n", rc,
+	hakios_say("s3910: stopped rc=%d header=%02x %02x %02x %02x\n", rc,
 	    h->header[0], h->header[1], h->header[2], h->header[3]);
 	thread_terminate(current_thread());
 }
@@ -834,7 +865,7 @@ hakios_synaptics_init(void)
 	    (!PE_parse_boot_argn("synaptics", &enabled, sizeof(enabled)) || enabled != 1)) {
 		return;
 	}
-	printf("synaptics: S3910 dodge preserve-mode\n");
+	hakios_say("synaptics: S3910 dodge preserve-mode\n");
 	if (kernel_thread_start(s3910_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

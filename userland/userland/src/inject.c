@@ -848,9 +848,9 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
  * leaves an application, the swipe back in a navigation stack, the pull down from the top) take
  * no touch that is not so marked, whatever its path. All we have is where the finger landed.
  */
-#define EDGE_SIDE       (16.0 / 375)
-#define EDGE_TOP        (16.0 / 812)
-#define EDGE_BOTTOM     (34.0 / 812)    /* the strip below the applications' content, where the home bar is */
+#define EDGE_SIDE       (16.0 / 480)
+#define EDGE_TOP        (16.0 / 1056)
+#define EDGE_BOTTOM     (34.0 / 1056)   /* the strip below the applications' content, where the home bar is */
 
 static struct {
 	bool touching, edge;
