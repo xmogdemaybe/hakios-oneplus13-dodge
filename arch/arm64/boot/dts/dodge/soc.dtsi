@@ -57,6 +57,18 @@
 		dsi0 = <0x0ae94000>;
 	};
 
+	// SM8750 TSENS v2 controllers (cluster 0, cluster 1, GPU).
+	thermal {
+		tsens = <0x0c228000 0x0c229000 0x0c22a000>;
+	};
+
+	// SM8750 SCMI performance protocol 0x13 channel (CPUCP mailbox ch 0).
+	scmi-perf {
+		shmem = <0x17b4e000>;
+		mailbox = <0x17830000>;
+		doorbell = <0x104>;
+	};
+
 	// What the loader (arch/arm64/boot/) tells the kernel about the machine.
 	// Note: SM8750 has non-uniform MPIDR (0x000..0x500, 0x10000..0x10100) and
 	// 0x40000 GIC redistributor stride per core.

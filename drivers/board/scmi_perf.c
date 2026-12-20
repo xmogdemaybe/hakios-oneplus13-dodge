@@ -6,6 +6,7 @@
  *   scmi_perf=1   the levels and limits are logged, nothing changed (thermal=2 is given no domain)
  *   scmi_perf=2   each domain is also asked for its highest level (the UI is drawn by the CPUs);
  *                 the level it was found at stays the floor that thermal=2 holds it back to
+ *   scmi_perf_mhz=N  optional ceiling in MHz for scmi_perf=2 (0: unlimited, full SCMI level table)
  *
  * Each domain's attributes (PERFORMANCE_DOMAIN_ATTRIBUTES) are logged: whether this agent may set its
  * level and its limits, whether it has fast channels, its sustained frequency.
@@ -24,24 +25,30 @@
 #include "log.h"
 #include <sys/systm.h>
 
-#define SCMI_SHMEM_SIZE 0x80UL
+#define SCMI_SHMEM_SIZE 0x200UL
 #define SCMI_MAILBOX_SIZE 0x1000UL
 #define SCMI_WORDS        ((SCMI_SHMEM_SIZE - 0x1c) / 4)
 #define SCMI_PERF               0x13
 #define SCMI_VERSION            0x0
 #define SCMI_ATTRIBUTES         0x1
 #define SCMI_PERF_DOMAIN_ATTRIBUTES 0x3
+#define SCMI_PERF_DESCRIBE_LEVELS 0x4
 #define SCMI_PERF_LIMITS_GET    0x6
 #define SCMI_PERF_LEVEL_SET     0x7
 #define SCMI_PERF_LEVEL_GET     0x8
 #define SCMI_DOMAINS_MAX  4
+#define SCMI_MAX_LEVELS   32
 
 static vm_offset_t scmi_shmem, scmi_mailbox;
 static uint32_t scmi_token, scmi_doorbell;
-static unsigned scmi_domains;                   /* domains with their level, limits and level indexing known */
+static unsigned scmi_domains;                   /* domains with their level table and boot level known */
 static unsigned scmi_handed;                    /* of those, the ones thermal=2 may set: scmi_perf=2's, once raised */
+static unsigned scmi_level_count[SCMI_DOMAINS_MAX];
+static uint32_t scmi_level_key[SCMI_DOMAINS_MAX][SCMI_MAX_LEVELS];
+static uint32_t scmi_level_khz[SCMI_DOMAINS_MAX][SCMI_MAX_LEVELS];
 static uint32_t scmi_found[SCMI_DOMAINS_MAX], scmi_top[SCMI_DOMAINS_MAX], scmi_now[SCMI_DOMAINS_MAX];
-static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* the level found, or the firmware's lowest if that is higher */
+static uint32_t scmi_floor[SCMI_DOMAINS_MAX];   /* index into scmi_level_key/khz: boot level (or higher floor) */
+static uint32_t scmi_desc_out[SCMI_WORDS];
 static LCK_GRP_DECLARE(scmi_lock_group, "hakios-scmi-perf");
 static LCK_MTX_DECLARE(scmi_lock, &scmi_lock_group);   /* one message on the channel at a time */
 
@@ -121,13 +128,14 @@ void
 hakios_scmi_perf_init(void)
 {
 	const struct hakios_board *board = hakios_board();
-	uint32_t version, attributes, enabled = 0;
+	uint32_t version, attributes, enabled = 0, cap_mhz = 0;
 	unsigned words;
 
 	if (!hakios_board_has(HAKIOS_HAS_CPUFREQ_SCMI) ||
 	    !PE_parse_boot_argn("scmi_perf", &enabled, sizeof(enabled)) || enabled < 1 || enabled > 2) {
 		return;
 	}
+	PE_parse_boot_argn("scmi_perf_mhz", &cap_mhz, sizeof(cap_mhz));
 	scmi_doorbell = board->scmi_perf.doorbell;
 	if (!board->scmi_perf.shmem || !board->scmi_perf.mailbox ||
 	    scmi_doorbell > SCMI_MAILBOX_SIZE - sizeof(uint32_t) || (scmi_doorbell & 3)) {
@@ -147,45 +155,102 @@ hakios_scmi_perf_init(void)
 	}
 
 	uint32_t domains = MIN(attributes & 0xffff, SCMI_DOMAINS_MAX);
-	hakios_say("scmi-perf: SCMI performance %u.%u, %u domains\n",
-	    version >> 16, version & 0xffff, domains);
+	uint32_t entry = version >= 0x40000 ? 5 : 3;    /* words per level: SCMI 4.0 adds frequency (kHz) and index */
+	uint32_t ceiling_khz = cap_mhz * 1000;
+	hakios_say("scmi-perf: SCMI performance %u.%u, %u domains (entry %u words, cap %u MHz)\n",
+	    version >> 16, version & 0xffff, domains, entry, cap_mhz);
 	for (uint32_t domain = 0; domain < domains; domain++) {
 		uint32_t level = 0, limits[2] = { 0, 0 }, attr[4];
-		bool have_level, have_limits, indexed = false;
+		uint32_t count = 0, boot_idx = 0, top_idx = 0;
+		bool have_level, have_limits, have_boot = false, indexed = false;
+		int lim_status;
 
 		/* what this agent may do with the domain, as the firmware says (PERFORMANCE_DOMAIN_ATTRIBUTES) */
 		if (scmi_query(SCMI_PERF_DOMAIN_ATTRIBUTES, &domain, 1, attr, 4, &words) == 0 && words >= 1) {
 			hakios_say("scmi-perf: domain %u attributes %#x: set limits %u, set level %u, fast channels %u, "
 			    "level indexing %u, sustained %u kHz at level %u\n", domain, attr[0], attr[0] >> 31, (attr[0] >> 30) & 1,
 			    (attr[0] >> 27) & 1, (attr[0] >> 25) & 1, words >= 4 ? attr[2] : 0, words >= 4 ? attr[3] : 0);
-			indexed = (attr[0] >> 25) & 1;
+			indexed = (entry == 5) && ((attr[0] >> 25) & 1);
+		}
+
+		for (uint32_t start = 0; count < SCMI_MAX_LEVELS;) {
+			uint32_t in[2] = { domain, start }, returned, remaining;
+			int st = scmi_query(SCMI_PERF_DESCRIBE_LEVELS, in, 2, scmi_desc_out, SCMI_WORDS - 1, &words);
+
+			if (st != 0 || words < 1) {
+				if (start == 0) {
+					hakios_say("scmi-perf: domain %u describe levels failed (status %d, words %u)\n",
+					    domain, st, words);
+				}
+				break;
+			}
+			returned = scmi_desc_out[0] & 0xfff;
+			remaining = scmi_desc_out[0] >> 16;
+			if (returned == 0 || 1 + returned * entry > words) {
+				break;
+			}
+			for (uint32_t i = 0; i < returned && count < SCMI_MAX_LEVELS; i++) {
+				const uint32_t *e = &scmi_desc_out[1 + i * entry];
+				uint32_t key = indexed ? e[4] : e[0];
+				uint32_t khz = (entry == 5 && e[3] != 0) ? e[3] : e[0];
+				uint32_t j = count++;
+
+				for (; j > 0 && scmi_level_khz[domain][j - 1] > khz; j--) {
+					scmi_level_khz[domain][j] = scmi_level_khz[domain][j - 1];
+					scmi_level_key[domain][j] = scmi_level_key[domain][j - 1];
+				}
+				scmi_level_khz[domain][j] = khz;
+				scmi_level_key[domain][j] = key;
+			}
+			start += returned;
+			if (remaining == 0) {
+				break;
+			}
 		}
 
 		have_level = scmi_query(SCMI_PERF_LEVEL_GET, &domain, 1, &level, 1, &words) == 0 && words >= 1;
 		if (have_level) {
-			hakios_say("scmi-perf: domain %u current level %u\n", domain, level);
+			for (uint32_t i = 0; i < count; i++) {
+				if (scmi_level_key[domain][i] == level) {
+					boot_idx = i;
+					have_boot = true;
+					break;
+				}
+			}
+			hakios_say("scmi-perf: domain %u current level %u (%u kHz)\n", domain, level,
+			    have_boot ? scmi_level_khz[domain][boot_idx] : 0);
 		}
-		have_limits = scmi_query(SCMI_PERF_LIMITS_GET, &domain, 1, limits, 2, &words) == 0 && words >= 2;
+		lim_status = scmi_query(SCMI_PERF_LIMITS_GET, &domain, 1, limits, 2, &words);
+		have_limits = lim_status == 0 && words >= 2;
 		if (have_limits) {
 			hakios_say("scmi-perf: domain %u limits %u..%u\n", domain, limits[1], limits[0]);
+		} else {
+			hakios_say("scmi-perf: domain %u limits unavailable (status %d, words %u)\n",
+			    domain, lim_status, words);
 		}
-		/* only a prefix of domains that answered both is handed on: a gap would shift the numbering */
-		if (!have_level || !have_limits || domain != scmi_domains || limits[0] < level) {
+		if (count > 0) {
+			for (uint32_t i = 0; i < count; i++) {
+				if (ceiling_khz == 0 || scmi_level_khz[domain][i] <= ceiling_khz) {
+					top_idx = i;
+				}
+			}
+			if (have_boot && top_idx < boot_idx) {
+				top_idx = boot_idx;
+			}
+			hakios_say("scmi-perf: domain %u described %u levels: min %u kHz (key %u), max %u kHz (key %u), "
+			    "cap %u kHz (idx %u, key %u)\n", domain, count,
+			    scmi_level_khz[domain][0], scmi_level_key[domain][0],
+			    scmi_level_khz[domain][count - 1], scmi_level_key[domain][count - 1],
+			    scmi_level_khz[domain][top_idx], top_idx, scmi_level_key[domain][top_idx]);
+		}
+		/* only a prefix of domains with a described table and known boot level is handed on */
+		if (count == 0 || !have_level || !have_boot || domain != scmi_domains) {
 			continue;
 		}
-		/*
-		 * Without level indexing a level is one of the values the firmware lists (PERFORMANCE_DESCRIBE_LEVELS), not
-		 * a step: the top less one, the first that thermal=2 would ask for, is none of them. Such a domain is neither
-		 * raised nor handed on, and with it the prefix ends.
-		 */
-		if (!indexed) {
-			hakios_say("scmi-perf: domain %u: its levels are not known to be steps (no level indexing): left as found, "
-			    "and not held back by thermal\n", domain);
-			continue;
-		}
-		scmi_found[domain] = scmi_now[domain] = level;
-		scmi_top[domain] = limits[0];
-		scmi_floor[domain] = MAX(level, limits[1]);
+		scmi_level_count[domain] = count;
+		scmi_found[domain] = scmi_now[domain] = boot_idx;
+		scmi_top[domain] = top_idx;
+		scmi_floor[domain] = boot_idx;
 		scmi_domains++;
 	}
 	if (enabled >= 2) {
@@ -198,8 +263,9 @@ hakios_scmi_perf_init(void)
 				level = UINT32_MAX;
 			}
 			lck_mtx_unlock(&scmi_lock);
-			hakios_say("scmi-perf: domain %u asked for level %u: status %d, now %d\n", domain,
-			    scmi_top[domain], status, (int)level);
+			hakios_say("scmi-perf: domain %u asked for idx %u (key %u, %u kHz): status %d, now key %d\n",
+			    domain, scmi_top[domain], scmi_level_key[domain][scmi_top[domain]],
+			    scmi_level_khz[domain][scmi_top[domain]], status, (int)level);
 			/*
 			 * Not raised (or not known to be): thermal=2 starts from the top, and its first step down would ask for
 			 * the top less one -- above where the domain is, while the phone is hot. Its top is the level found, so
@@ -253,7 +319,8 @@ hakios_scmi_perf_quiesce(void)
 		}
 	}
 	for (domain = 0; domain < scmi_domains; domain++) {
-		uint32_t in[2] = { domain, scmi_found[domain] };
+		uint32_t key = scmi_level_key[domain][scmi_found[domain]];
+		uint32_t in[2] = { domain, key };
 		unsigned words;
 		int status;
 
@@ -264,7 +331,8 @@ hakios_scmi_perf_quiesce(void)
 		if (status == 0) {
 			scmi_now[domain] = scmi_found[domain];
 		}
-		hakios_say("scmi-perf: at the run's end: domain %u back at level %u: status %d\n", domain, scmi_found[domain], status);
+		hakios_say("scmi-perf: at the run's end: domain %u back at idx %u (key %u, %u kHz): status %d\n",
+		    domain, scmi_found[domain], key, scmi_level_khz[domain][scmi_found[domain]], status);
 	}
 }
 
@@ -298,9 +366,12 @@ scmi_set(unsigned domain, uint32_t level)
 	int status;
 
 	/* (the top wins over a floor above it: a domain not raised has the level found for its top) */
+	if (scmi_level_count[domain] == 0) {
+		return -1;
+	}
 	level = MIN(MAX(level, scmi_floor[domain]), scmi_top[domain]);
 	in[0] = domain;
-	in[1] = level;
+	in[1] = scmi_level_key[domain][level];
 	lck_mtx_lock(&scmi_lock);
 	was = scmi_now[domain];
 	/*
