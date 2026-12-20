@@ -7,8 +7,12 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,6 +73,111 @@ own_class_method(Class cls, SEL sel)
 	return method && (!parent || method != class_getClassMethod(parent, sel)) ? method : NULL;
 }
 
+static Method
+own_instance_method(Class cls, SEL sel)
+{
+	Method method = class_getInstanceMethod(cls, sel);
+	Class parent = class_getSuperclass(cls);
+	return method && (!parent || method != class_getInstanceMethod(parent, sel)) ? method : NULL;
+}
+
+typedef struct {
+	double x;
+	double y;
+	double w;
+	double h;
+} SBRect;
+
+static double g_shift;
+static atomic_bool g_ds_tick_queued;
+
+static void
+sb_log(const char *msg)
+{
+	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (fd < 0)
+		return;
+	dprintf(fd, "hakios: statusbar %s[%d]: %s\n", getprogname(), getpid(), msg);
+	close(fd);
+}
+
+#define SB_LOGF(fmt, ...) do { \
+	char _buf[384]; \
+	snprintf(_buf, sizeof(_buf), fmt, __VA_ARGS__); \
+	sb_log(_buf); \
+} while (0)
+
+static id
+safe_obj_call0(id obj, const char *sel_name)
+{
+	if (!obj)
+		return NULL;
+	SEL sel = sel_registerName(sel_name);
+	Method m = class_getInstanceMethod(object_getClass(obj), sel);
+	if (!m || method_getNumberOfArguments(m) != 2)
+		return NULL;
+	char rt[16];
+	method_getReturnType(m, rt, sizeof(rt));
+	if (rt[0] != '@')
+		return NULL;
+	return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static long
+safe_long_call0(id obj, const char *sel_name, long fallback)
+{
+	if (!obj)
+		return fallback;
+	SEL sel = sel_registerName(sel_name);
+	Method m = class_getInstanceMethod(object_getClass(obj), sel);
+	if (!m || method_getNumberOfArguments(m) != 2)
+		return fallback;
+	char rt[16];
+	method_getReturnType(m, rt, sizeof(rt));
+	if (rt[0] != 'q' && rt[0] != 'Q' && rt[0] != 'i' && rt[0] != 'I')
+		return fallback;
+	return ((long (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static bool
+safe_get_double0(id obj, const char *sel_name, double *out)
+{
+	if (!obj)
+		return false;
+	SEL sel = sel_registerName(sel_name);
+	Method m = class_getInstanceMethod(object_getClass(obj), sel);
+	if (!m || method_getNumberOfArguments(m) != 2)
+		return false;
+	char rt[16];
+	method_getReturnType(m, rt, sizeof(rt));
+	if (rt[0] != 'd')
+		return false;
+	*out = ((double (*)(id, SEL))objc_msgSend)(obj, sel);
+	return true;
+}
+
+#include "inject_statusbar_squishy.inc"
+
+static bool
+hooks_pending(void)
+{
+	return !atomic_load(&g_squishy_hooked[0]) || !atomic_load(&g_squishy_hooked[1]);
+}
+
+static void
+ds_tick(void *ctx __attribute__((unused)))
+{
+	atomic_store(&g_ds_tick_queued, false);
+	try_hook_squishy();
+}
+
+static void
+ds_image_loaded(const struct mach_header *mh __attribute__((unused)))
+{
+	if (hooks_pending() && !atomic_exchange(&g_ds_tick_queued, true))
+		dispatch_async_f(dispatch_get_main_queue(), NULL, ds_tick);
+}
+
 __attribute__((constructor))
 static void
 statusbar26_init(void)
@@ -78,6 +187,7 @@ statusbar26_init(void)
 	unsigned hooked = 0;
 
 	if (shift <= 0) return;
+	g_shift = shift;
 	for (size_t i = 0; i < sizeof(providers) / sizeof(providers[0]); i++) {
 		Class cls = objc_getClass(providers[i]);
 		Method method = cls ? own_class_method(cls, sel) : NULL;
@@ -100,4 +210,7 @@ statusbar26_init(void)
 		    getprogname(), getpid(), shift, hooked);
 		close(fd);
 	}
+	try_hook_squishy();
+	if (hooks_pending())
+		objc_addLoadImageFunc(ds_image_loaded);
 }

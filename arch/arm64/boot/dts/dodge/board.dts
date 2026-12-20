@@ -56,4 +56,10 @@
 	loader {
 		fb-base = <0xfc800000>;
 	};
+
+	screen {
+		// Fallback leadingCenteringOffset shift for non-DynamicSplit providers only.
+		// DynamicSplit SquishyLayout pins leading/trailing to main.owningView +/- 30.0 pt.
+		statusbar-leading-shift = <24>;
+	};
 };
