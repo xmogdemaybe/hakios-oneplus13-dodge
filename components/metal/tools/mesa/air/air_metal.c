@@ -77,6 +77,7 @@
 #include "util/u_gen_mipmap.h"
 #include "util/u_sampler.h"
 #include "util/u_debug.h"
+#include "air_draw_prof.inc"
 
 /* Two seconds, the same wait air_run uses, and for the same reason: a dispatch nobody
  * waited for is not a result, and on this GPU one timeout wedges the core for the rest
@@ -1777,6 +1778,7 @@ rwa_device_open(char *why, size_t why_size)
     */
    device->ubo_offset_align = MAX2(device->screen->caps.constant_buffer_offset_alignment, 1);
    device->ssbo_offset_align = MAX2(device->screen->caps.shader_buffer_offset_alignment, 1);
+   air_prof_init();
 
    return device;
 
@@ -6169,6 +6171,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
    struct rwa_device *device = compute->device;
    struct pipe_context *pipe = device->pipe;
    const char *name = compute->info.entry_point ? compute->info.entry_point : "the shader";
+   uint64_t tp_d0 = air_prof_now();
 
    /* A caller with nothing to bind may say so with NULL rather than with a zeroed
     * struct. A shader that declares anything is then refused by the counts below,
@@ -6326,12 +6329,17 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
     * ordering across launch_grid and unbind_stage's writeback resource_copy_region only
     * needs stream-order memory barriers instead of two blocking CPU fence waits.
     */
+   uint64_t tp_d1 = air_prof_now();
    int rc = 0;
+   uint64_t tp_d2;
+   uint64_t tp_d3;
    if (!device->software && pipe->memory_barrier != NULL) {
       pipe->memory_barrier(pipe, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE |
                                  PIPE_BARRIER_TEXTURE | PIPE_BARRIER_UPDATE |
                                  PIPE_BARRIER_FRAMEBUFFER);
+      tp_d2 = air_prof_now();
       unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
+      tp_d3 = air_prof_now();
       if (bound.num_back) {
          pipe->memory_barrier(pipe, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_VERTEX_BUFFER |
                                     PIPE_BARRIER_INDEX_BUFFER | PIPE_BARRIER_CONSTANT_BUFFER |
@@ -6339,10 +6347,14 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
       }
    } else {
       rc = finish_or_say_why(device, true, "dispatch", why, why_size);
+      tp_d2 = air_prof_now();
       unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
+      tp_d3 = air_prof_now();
       if (rc == 0 && bound.num_back)
          rc = finish_or_say_why(device, true, "dispatch-writeback", why, why_size);
    }
+   uint64_t tp_d4 = air_prof_now();
+   air_prof_add_disp(tp_d1 - tp_d0, tp_d2 - tp_d1, tp_d4 - tp_d3, tp_d4);
    return rc;
 }
 
@@ -9694,6 +9706,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    struct pipe_context *pipe = device->pipe;
    const char *fname = render->finfo.entry_point ? render->finfo.entry_point
                                                  : "the fragment shader";
+   uint64_t tp_t0 = air_prof_now(), tp_t1 = 0, tp_t2 = 0, tp_t3 = 0, tp_t4 = 0, tp_t5 = 0;
 
    if (!draw) {
       say(why, why_size, "a draw with no description");
@@ -10009,6 +10022,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * field left at zero that happens to mean "one sample" is a thing to be found out by
     * the next driver rather than by this comment.
     */
+   tp_t1 = air_prof_now();
    struct pipe_framebuffer_state fb = { .width = w, .height = h,
                                         .nr_cbufs = draw->color_count,
                                         .samples = samples };
@@ -10177,6 +10191,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    pipe->set_vertex_buffers(pipe, nvb, vbs);
 
    struct rwa_bound fbound = { 0 }, vbound = { 0 };
+   tp_t2 = air_prof_now();
    struct pipe_sampler_view *fetch_views[8] = { 0 };   /* (softpipe's framebuffer fetch, below) */
    struct pipe_box fetch_boxes[8];
    int rc = -1;
@@ -10239,6 +10254,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * of Load and the case where this does nothing.
     */
    unsigned implicit_clear_mask = 0u;
+   tp_t3 = air_prof_now();
    {
       union pipe_color_union clear;
       unsigned mask = 0;
@@ -10313,6 +10329,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
 
    {
+      tp_t4 = air_prof_now();
       /*
        * The one call both forms go through, which is Gallium's shape and not two of
        * ours: `index_size` 0 is a non-indexed draw there as it is here, `start` is in
@@ -10371,6 +10388,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    rc = rwa_draws_waited ? finish_or_say_why(device, true, "draw", why, why_size) : 0;
 
 unbind:
+   tp_t5 = air_prof_now();
    unbind_stage(device, MESA_SHADER_FRAGMENT, &fbound);
    for (unsigned i = 0; i < 8; i++)
       pipe_sampler_view_reference(&fetch_views[i], NULL);
@@ -10382,6 +10400,11 @@ unbind:
     */
    if (device->software)
       rwa_fb_unbind(device);
+   if (tp_t5 && tp_t4) {
+      uint64_t tp_end = air_prof_now();
+      air_prof_add_draw(tp_t1 - tp_t0, tp_t2 - tp_t1, tp_t3 - tp_t2,
+                        tp_t4 - tp_t3, tp_t5 - tp_t4, tp_end - tp_t5, tp_end);
+   }
    return rc;
 }
 
