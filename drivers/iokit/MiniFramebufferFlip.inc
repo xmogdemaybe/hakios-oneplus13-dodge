@@ -1,3 +1,184 @@
+extern "C" {
+extern lck_mtx_t hakios_smmu_lock;
+}
+
+static inline uint32_t
+ddp_read(volatile const uint32_t * base, uint32_t off)
+{
+	const uint32_t v = base[off / 4];
+
+	__builtin_arm_dsb(0xf);
+	return v;
+}
+
+static inline uint64_t
+ddp_read64(volatile const uint32_t * base, uint32_t off)
+{
+	const uint64_t lo = ddp_read(base, off);
+	const uint64_t hi = ddp_read(base, off + 4);
+
+	return lo | (hi << 32);
+}
+
+/* Strictly read-only DPU 12.0 + Apps SMMU handoff probe (dodge_direct=1). */
+void
+IOMobileFramebuffer::dodgeScanoutProbe(void)
+{
+	const struct hakios_board * board = hakios_board();
+
+	if (board == NULL || board->name == NULL || strcmp(board->name, "dodge") != 0) {
+		return;
+	}
+	IOLog("dodge-probe: start (fb %#llx, %ux%u, stride %u)\n",
+	    (unsigned long long) vinfo.v_physaddr, fPanelWidth, fPanelHeight, fRowBytes);
+
+	/* Verify display clocks and GDSCR before touching DPU 0x0ae01000 (SM8750 offsets from dispcc-sm8750 / gcc-sm8750). */
+	volatile const uint32_t * gcc = (volatile const uint32_t *) mapPhysical(0x00127000UL, 0x1000, kIOMapInhibitCache);
+	volatile const uint32_t * dispcc = (volatile const uint32_t *) mapPhysical(0x0af00000UL, 0x10000, kIOMapInhibitCache);
+	if (gcc == NULL || dispcc == NULL) {
+		IOLog("dodge-probe: abort: clock map failed (gcc %p dispcc %p)\n", gcc, dispcc);
+		return;
+	}
+	const uint32_t gcc_ahb = ddp_read(gcc, 0x004);
+	const uint32_t disp_ahb = ddp_read(dispcc, 0x80b0);
+	const uint32_t disp_mdp = ddp_read(dispcc, 0x8010);
+	const uint32_t disp_gdsc = ddp_read(dispcc, 0x9000);
+	const uint32_t dt_gdsc = board->clocks.dispcc_mdss_gdscr ? ddp_read(dispcc, board->clocks.dispcc_mdss_gdscr) : 0;
+	const uint32_t dt_ahb = board->clocks.dispcc_mdss_ahb_cbcr ? ddp_read(dispcc, board->clocks.dispcc_mdss_ahb_cbcr) : 0;
+	const bool gcc_ok = !(gcc_ahb >> 31) || (gcc_ahb & 2u);
+	const bool ahb_ok = !(disp_ahb >> 31) || (disp_ahb & 2u);
+	const bool mdp_ok = !(disp_mdp >> 31) || (disp_mdp & 2u);
+	const bool gdsc_ok = (disp_gdsc >> 31) != 0;
+
+	IOLog("dodge-probe: clk gcc_ahb=%#x disp_ahb=%#x disp_mdp=%#x disp_gdsc=%#x (dt gdsc@%#x=%#x ahb@%#x=%#x)\n",
+	    gcc_ahb, disp_ahb, disp_mdp, disp_gdsc,
+	    board->clocks.dispcc_mdss_gdscr, dt_gdsc, board->clocks.dispcc_mdss_ahb_cbcr, dt_ahb);
+	if (!gcc_ok || !ahb_ok || !mdp_ok || !gdsc_ok) {
+		IOLog("dodge-probe: abort: display clocks/GDSCR not active (gcc=%u ahb=%u mdp=%u gdsc=%u)\n",
+		    (unsigned) gcc_ok, (unsigned) ahb_ok, (unsigned) mdp_ok, (unsigned) gdsc_ok);
+		return;
+	}
+
+	/* Read-only DPU 12.0 dump (0x0ae00000, size 0x94000). */
+	volatile const uint32_t * mdss = (volatile const uint32_t *) mapPhysical(0x0ae00000UL, 0x94000, kIOMapInhibitCache);
+	if (mdss == NULL) {
+		IOLog("dodge-probe: abort: MDSS map failed\n");
+		return;
+	}
+	static const uint32_t mdp_off = 0x1000u;
+	static const struct {
+		const char * name;
+		uint32_t base;
+	} pipes[10] = {
+		{ "vig0", 0x4000 }, { "vig1", 0x6000 }, { "vig2", 0x8000 }, { "vig3", 0xa000 },
+		{ "dma0", 0x24000 }, { "dma1", 0x26000 }, { "dma2", 0x28000 },
+		{ "dma3", 0x2a000 }, { "dma4", 0x2c000 }, { "dma5", 0x2e000 },
+	};
+	const uint32_t rev = ddp_read(mdss, mdp_off);
+	IOLog("dodge-probe: dpu rev=%#x (expect 0xc0000000)\n", rev);
+
+	uint32_t active_pipes = 0;
+	for (unsigned c = 0; c < 6; c++) {
+		const uint32_t ctl = mdp_off + 0x15000u + 0x1000u * c;
+		const uint32_t intf_act = ddp_read(mdss, ctl + 0x0f4);
+		const uint32_t fetch_act = ddp_read(mdss, ctl + 0x0fc);
+		const uint32_t pipe_act = ddp_read(mdss, ctl + 0x12c);
+		const uint32_t flush = ddp_read(mdss, ctl + 0x018);
+
+		if (intf_act || fetch_act || pipe_act || flush) {
+			IOLog("dodge-probe: ctl%u intf=%#x fetch=%#x pipe_act=%#x flush=%#x\n",
+			    c, intf_act, fetch_act, pipe_act, flush);
+			active_pipes |= fetch_act ? fetch_act : pipe_act;
+		}
+	}
+	for (unsigned p = 0; p < 10; p++) {
+		const uint32_t bit = 1u << (p < 4 ? p + 16 : p - 4);
+		if (!(active_pipes & bit)) {
+			continue;
+		}
+		const uint32_t b = mdp_off + pipes[p].base;
+		IOLog("dodge-probe: pipe %s src_size=%#x src_xy=%#x out_size=%#x out_xy=%#x addr=%#x stride=%u fmt=%#x op=%#x\n",
+		    pipes[p].name, ddp_read(mdss, b + 0x00), ddp_read(mdss, b + 0x08),
+		    ddp_read(mdss, b + 0x0c), ddp_read(mdss, b + 0x10),
+		    ddp_read(mdss, b + 0x14), ddp_read(mdss, b + 0x24),
+		    ddp_read(mdss, b + 0x30), ddp_read(mdss, b + 0x38));
+	}
+	for (unsigned n = 1; n <= 2; n++) {
+		const uint32_t intf = mdp_off + 0x34000u + 0x1000u * n;
+		IOLog("dodge-probe: intf%u mdp_frames=%u frame_count=%u tear_count=%#x autorefresh=%#x\n",
+		    n, ddp_read(mdss, intf + 0xa4), ddp_read(mdss, intf + 0xac),
+		    ddp_read(mdss, intf + 0x298), ddp_read(mdss, intf + 0x2b4));
+	}
+
+	/* Read-only Apps SMMU dump (0x15000000, size 0x100000) under hakios_smmu_lock. */
+	lck_mtx_lock(&hakios_smmu_lock);
+	volatile const uint32_t * smmu = (volatile const uint32_t *) mapPhysical(0x15000000UL, 0x100000, kIOMapInhibitCache);
+	if (smmu == NULL) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		IOLog("dodge-probe: abort: Apps SMMU map failed\n");
+		return;
+	}
+	const uint32_t scr0 = ddp_read(smmu, 0x000);
+	const uint32_t idr0 = ddp_read(smmu, 0x020);
+	const uint32_t idr1 = ddp_read(smmu, 0x024);
+	const uint32_t idr2 = ddp_read(smmu, 0x028);
+	const uint32_t sgfsr = ddp_read(smmu, 0x048);
+	const uint32_t nr = idr0 & 0xffu;
+	const uint32_t banks = idr1 & 0xffu;
+	const uint32_t pages = 2u << ((idr1 >> 28) & 7u);
+
+	IOLog("dodge-probe: smmu scr0=%#x idr0=%#x idr1=%#x idr2=%#x sgfsr=%#x streams=%u banks=%u pages=%u\n",
+	    scr0, idr0, idr1, idr2, sgfsr, nr, banks, pages);
+
+	uint32_t matched_bank = banks;
+	unsigned matched_slot = nr;
+	for (unsigned i = 0; i < nr && i < 256; i++) {
+		const uint32_t smr = ddp_read(smmu, 0x800 + 4 * i);
+		const uint32_t s2cr = ddp_read(smmu, 0xc00 + 4 * i);
+		if (smr == UINT32_MAX || s2cr == UINT32_MAX || !(smr >> 31)) {
+			continue;
+		}
+		if (((smr ^ 0x800u) & 0x7fffu & ~((smr >> 16) | 2u)) != 0) {
+			continue;
+		}
+		IOLog("dodge-probe: smr[%u]=%#x s2cr[%u]=%#x\n", i, smr, i, s2cr);
+		if (matched_bank == banks && (s2cr & 0x30000u) == 0 && (s2cr & 0xffu) < banks) {
+			matched_bank = s2cr & 0xffu;
+			matched_slot = i;
+		}
+	}
+	if (matched_bank < banks && pages + matched_bank <= 256) {
+		bool shared = false;
+		for (unsigned i = 0; i < nr && i < 256; i++) {
+			if (i == matched_slot) {
+				continue;
+			}
+			const uint32_t smr = ddp_read(smmu, 0x800 + 4 * i);
+			const uint32_t s2cr = ddp_read(smmu, 0xc00 + 4 * i);
+			if (smr != UINT32_MAX && (smr >> 31) && (s2cr & 0x300ffu) == matched_bank) {
+				IOLog("dodge-probe: cb%u shared with slot %u smr=%#x s2cr=%#x\n",
+				    matched_bank, i, smr, s2cr);
+				shared = true;
+			}
+		}
+		const uint32_t cb = (pages + matched_bank) * 0x1000u;
+		IOLog("dodge-probe: cb%u shared=%u cbar=%#x cba2r=%#x sctlr=%#x tcr2=%#x ttbr0=%#llx ttbr1=%#llx tcr=%#x mair0=%#x mair1=%#x fsr=%#x\n",
+		    matched_bank, (unsigned) shared,
+		    ddp_read(smmu, 0x1000 + 4 * matched_bank),
+		    ddp_read(smmu, 0x1800 + 4 * matched_bank),
+		    ddp_read(smmu, cb + 0x00), ddp_read(smmu, cb + 0x10),
+		    (unsigned long long) ddp_read64(smmu, cb + 0x20),
+		    (unsigned long long) ddp_read64(smmu, cb + 0x28),
+		    ddp_read(smmu, cb + 0x30), ddp_read(smmu, cb + 0x38),
+		    ddp_read(smmu, cb + 0x3c), ddp_read(smmu, cb + 0x58));
+	} else {
+		IOLog("dodge-probe: no dedicated display bank found (matched_bank=%u banks=%u)\n",
+		    matched_bank, banks);
+	}
+	lck_mtx_unlock(&hakios_smmu_lock);
+	IOLog("dodge-probe: done\n");
+}
+
 void
 IOMobileFramebuffer::flipStart(void)
 {
@@ -7,6 +188,20 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
+	if (gDodgeDirect == 1) {
+		dodgeScanoutProbe();
+		return;
+	}
+	if (gDodgeDirect == 2 && board != NULL && board->name != NULL && strcmp(board->name, "dodge") == 0) {
+		const uint32_t bytes = fPanelHeight * fRowBytes;
+
+		if (dodge_display_verify(vinfo.v_physaddr, fBase, bytes, fPanelHeight)) {
+			IOLog("dodge: scanout verified; deferring demand-mode init to first present\n");
+		} else {
+			IOLog("dodge: direct scanout verify failed; falling back to software copy\n");
+		}
+		return;
+	}
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
 	    vinfo.v_physaddr == 0) {
 		return;
@@ -354,6 +549,12 @@ IOMobileFramebuffer::flipQuiesce(void)
 	MiniIOSurface * surface;
 	unsigned shown;
 
+	if (dodge_scan.switched || dd_refresh.triggered) {
+		const bool smmu_ok = dd_restore();
+		const bool ref_ok = dodge_refresh_restore();
+
+		IOLog("dodge: quiesce smmu_restore=%u refresh_restore=%u\n", (unsigned)smmu_ok, (unsigned)ref_ok);
+	}
 	if (fFlipCount == 0) {
 		return;
 	}

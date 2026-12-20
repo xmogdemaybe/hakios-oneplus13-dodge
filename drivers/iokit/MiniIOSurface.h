@@ -233,6 +233,11 @@ void            MiniIOSurfaceLockReport(uint64_t * syncs, uint64_t * waits, uint
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (BoardGPU.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+struct DodgeFrameStamp {
+	uint32_t fence, seed;
+};
+bool            MiniIOSurfaceBeginScan(MiniIOSurface * surface, const DodgeFrameStamp &stamp);
+void            MiniIOSurfaceEndScan(MiniIOSurface * surface);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /*

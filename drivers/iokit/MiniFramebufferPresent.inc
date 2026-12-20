@@ -520,6 +520,46 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	unsigned flipTo = FLIP_NONE;
 	MiniIOSurface * scanned = NULL;
 	uint64_t scannedAt = 0;
+	bool dodge_shown = false;
+	static bool dodge_lazy_tried = false;
+	if (gDodgeDirect == 2 && dd_flip.verified && !dodge_lazy_tried && surfaces[0] != NULL) {
+		dodge_lazy_tried = true;
+		if (dodge_refresh_min_start() && dodge_scan_start()) {
+			thread_t reaper;
+
+			if (kernel_thread_start(&IOMobileFramebuffer::dodgeReaper, this, &reaper) == KERN_SUCCESS) {
+				thread_set_thread_name(reaper, "dodge scanout reaper");
+				thread_deallocate(reaper);
+				gFlipping = this;
+				IOLog("dodge: direct scanout ready (lazy, dodge_direct=2)\n");
+			} else {
+				dodge_scan.armed = false;
+				(void)dd_restore();
+				(void)dodge_refresh_restore();
+				IOLog("dodge: reaper thread start failed; falling back to software copy\n");
+			}
+		} else {
+			(void)dd_restore();
+			(void)dodge_refresh_restore();
+			IOLog("dodge: lazy demand-mode init failed; falling back to software copy\n");
+		}
+	}
+	if (dodge_scan.armed && surfaces[0] != NULL) {
+		if (!fGraphics) {
+			fGraphics = true;
+			PE_initialize_console(NULL, kPEGraphicsMode);
+			PE_initialize_console(NULL, kPEReleaseScreen);
+		}
+		DodgeFrameStamp stamp = {
+			__atomic_load_n(&surfaces[0]->drawn, __ATOMIC_ACQUIRE),
+			__atomic_load_n(&surfaces[0]->shared()->seed, __ATOMIC_ACQUIRE),
+		};
+		dodge_shown = dodgePresent(swap, surfaces, stamp);
+	}
+	if (dodge_shown) {
+		layers = 1;
+		composed = mach_absolute_time();
+	} else {
 	if (fFlipCount != 0 && fGraphics) {
 		flipSettle();
 		if (fFlipCount != 0) {
@@ -696,7 +736,27 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		flipShowSurface(scanned, scannedAt);
 	} else if (flipTo != FLIP_NONE) {
 		flipShow(flipTo);
+	} else if (dd_refresh.triggered && dd_flip.pa[0] != 0) {
+		while (dodge_scan.pending) {
+			IOLockSleep(fLock, &dodge_scan.pending, THREAD_UNINT);
+		}
+		if (dodge_dsi_idle(9000) && dd_quiet()) {
+			dodge_scan.began = mach_absolute_time();
+			dd_point((uint32_t)dd_flip.pa[0], DD_PANEL_STRIDE);
+			if (dodge_scan.switched) {
+				(void)dd_complete((uint32_t)dd_flip.pa[0], DD_PANEL_STRIDE, true);
+			} else {
+				(void)dodge_dsi_idle(10000);
+				for (unsigned i = 0; i < 400; i++) {
+					if (dodge_counter(1) - dodge_scan.before >= 1 && dd_quiet()) {
+						break;
+					}
+					IODelay(25);
+				}
+			}
+		}
 	}
+	}       /* (!dodge_shown) */
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
 
@@ -764,6 +824,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);
 			fStatFlips = fStatFlipsOver = fStatUnderruns = fStatScanned = fStatFlushLate = 0;
 		}
+		dd_report();
 		if (surfaces[0] != NULL) {
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
 			    surfaces[0]->sid, surfaces[0]->drawn);

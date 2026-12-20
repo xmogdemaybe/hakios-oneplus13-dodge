@@ -279,6 +279,11 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
  * kept the kernel at a second of processor time in two; the phone ran at 85 C, its cores held at 1.2-1.5 GHz.
  */
 static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
+/* Boot-arg dodge_direct: 0 = off, 1 = read-only DPU 12.0 + Apps SMMU probe, 2 = active zero-copy scanout on dodge. */
+static TUNABLE(uint32_t, gDodgeDirect, "dodge_direct", 0);
+extern "C" {
+extern lck_mtx_t hakios_smmu_lock;
+}
 #define INTF_INTR_CLEAR         0x1c8
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -652,6 +657,9 @@ public:
 	void scanCalibrate(void);
 	void record(MiniIOSurface * s);
 	void flipStart(void);
+	void dodgeScanoutProbe(void);
+	static void dodgeReaper(void * arg, wait_result_t result);
+	bool dodgePresent(const uint8_t * swap, MiniIOSurface ** sources, const DodgeFrameStamp &stamp);
 	unsigned flipBack(void);
 	void flipSettle(void);
 	void flipShow(unsigned buffer);
@@ -940,8 +948,12 @@ IOMobileFramebuffer::start(IOService * provider)
 		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
 		uint32_t scale = gFBScale;
 
-		fWidth = fWidth / ownScale * scale;
-		fHeight = fHeight / ownScale * scale;
+		if (gFBWidth == kFBNotGiven) {
+			fWidth = fWidth / ownScale * scale;
+		}
+		if (gFBHeight == kFBNotGiven) {
+			fHeight = fHeight / ownScale * scale;
+		}
 		/* what the loader's device tree says about the scale is where MobileGestalt has it from */
 		for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
 			IORegistryEntry * node = IORegistryEntry::fromPath(places[i][0], gIODTPlane);
@@ -1062,6 +1074,10 @@ fb_bootarg_metal(void)
 	return PE_parse_boot_argn("metal", &metal, sizeof(metal)) ? metal : 0;
 }
 
+#include "DodgeDisplayBuffering.inc"
+#include "DodgeRefreshMin.inc"
+#include "DodgeScanout.inc"
+#include "DodgeRetirement.inc"
 #include "MiniFramebufferFlip.inc"
 #include "MiniFramebufferRows.inc"
 #include "MiniFramebufferPresent.inc"

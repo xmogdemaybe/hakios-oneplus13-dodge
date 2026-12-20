@@ -379,6 +379,40 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
 	return true;
 }
 
+static MiniIOSurface * gDodgeReading;
+
+bool
+MiniIOSurfaceBeginScan(MiniIOSurface * surface, const DodgeFrameStamp &stamp)
+{
+	if (gGPULock == NULL || !gGPUCoherent || surface == NULL || stamp.fence == 0) {
+		return false;
+	}
+	IOLockLock(gGPULock);
+	bool valid = gDodgeReading == NULL && !gGPUReported &&
+	    __atomic_load_n(&surface->drawn, __ATOMIC_ACQUIRE) == stamp.fence &&
+	    __atomic_load_n(&surface->shared()->seed, __ATOMIC_ACQUIRE) == stamp.seed &&
+	    hakios_gpu_ready() && hakios_gpu_done(stamp.fence);
+	if (valid) {
+		gDodgeReading = surface;
+	}
+	IOLockUnlock(gGPULock);
+	return valid;
+}
+
+void
+MiniIOSurfaceEndScan(MiniIOSurface * surface)
+{
+	if (gGPULock == NULL) {
+		return;
+	}
+	IOLockLock(gGPULock);
+	if (surface == gDodgeReading) {
+		gDodgeReading = NULL;
+		IOLockWakeup(gGPULock, &gDodgeReading, false);
+	}
+	IOLockUnlock(gGPULock);
+}
+
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 {
@@ -1776,11 +1810,45 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		}
 	}
 	/*
+	 * Zero-copy scanout (dodge_direct=2): if the display SMMU is currently scanning
+	 * out a surface named by this submission, wait on &gDodgeReading (65 ms max).
+	 * Otherwise fall back to the existing shownReading poll loop.
+	 */
+	if (gDodgeReading != NULL) {
+		AbsoluteTime scanDeadline;
+
+		clock_interval_to_deadline(65, kMillisecondScale, &scanDeadline);
+		while (gDodgeReading != NULL) {
+			bool conflict = false;
+
+			for (uint32_t i = 0; i < request->nr_bos; i++) {
+				struct gpu_buffer * b = buffer(bos[i].handle);
+				uint32_t flags = bos[i].flags;
+
+				if (b != NULL && b->surface != NULL &&
+				    (b->surface == gDodgeReading ||
+				    (b->surface->snapshot != NULL && b->surface->snapshot == gDodgeReading->memory)) &&
+				    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+					conflict = true;
+					break;
+				}
+			}
+			if (!conflict) {
+				break;
+			}
+			if (IOLockSleepDeadline(gGPULock, &gDodgeReading, scanDeadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+			    gDodgeReading != NULL) {
+				IOLockUnlock(gGPULock);
+				return kIOReturnTimeout;
+			}
+		}
+	}
+	/*
 	 * A surface this submission draws into that the display's driver is copying to the panel right now: waited for, the
 	 * lock let go meanwhile (MiniIOSurface shownReading). A copy takes some 10 ms at most; past GPU_SHOWN_WAIT_MS the
 	 * submission goes on all the same, as before.
 	 */
-	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
+	for (uint32_t waited = 0; gDodgeReading == NULL && waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
 		bool reading = false;
 
 		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {

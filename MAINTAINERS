@@ -176,6 +176,10 @@ F:	drivers/iokit/BoardGPU.cpp
 F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
+F:	drivers/iokit/DodgeDisplayBuffering.inc
+F:	drivers/iokit/DodgeRefreshMin.inc
+F:	drivers/iokit/DodgeScanout.inc
+F:	drivers/iokit/DodgeRetirement.inc
 F:	drivers/iokit/MiniFramebufferFlip.inc
 F:	drivers/iokit/MiniFramebufferRows.inc
 F:	drivers/iokit/MiniFramebufferPresent.inc
