@@ -220,18 +220,109 @@ diff --git a/src/freedreno/ir3/ir3_context.h b/src/freedreno/ir3/ir3_context.h
 diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
 --- a/src/freedreno/ir3/ir3_disk_cache.c	2026-10-15 02:12:24
 +++ b/src/freedreno/ir3/ir3_disk_cache.c	2026-10-27 02:24:25
-@@ -33,6 +33,10 @@
+@@ -6,6 +6,17 @@
+ #include "nir_serialize.h"
+ 
+ #include "ir3_compiler.h"
++#ifdef __APPLE__
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <mach-o/loader.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
+ #include "ir3_nir.h"
+ 
+ #define debug 0
+@@ -33,6 +44,83 @@
     if (ir3_shader_debug & IR3_DBG_NOCACHE)
        return;
  
 +#ifdef __APPLE__
-+   /* no build id in a Mach-O library to tell one build's shaders from another's: no cache */
++   static bool logged = false;
++   Dl_info info;
++   if (!dladdr((const void *)ir3_disk_cache_init, &info) || !info.dli_fbase)
++      return;
++   const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
++   if (mh->magic != MH_MAGIC_64)
++      return;
++   const uint8_t *cmd = (const uint8_t *)(mh + 1);
++   const uint8_t *uuid = NULL;
++   for (uint32_t i = 0; i < mh->ncmds; i++) {
++      const struct load_command *lc = (const struct load_command *)cmd;
++      if (lc->cmdsize < sizeof(*lc))
++         break;
++      if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
++         uuid = ((const struct uuid_command *)lc)->uuid;
++         break;
++      }
++      cmd += lc->cmdsize;
++   }
++   if (!uuid) {
++      if (!logged) {
++         logged = true;
++         int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++         if (fd >= 0) {
++            const char *m = "ir3-cache: disabled (no LC_UUID)\n";
++            write(fd, m, strlen(m));
++            close(fd);
++         }
++      }
++      return;
++   }
++   char timestamp[40];
++   snprintf(timestamp, sizeof(timestamp),
++            "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++            uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
++            uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
++   const char *dir = getenv("MESA_SHADER_CACHE_DIR");
++   char chosen[256];
++   if (!dir || !dir[0]) {
++      uid_t uid = geteuid();
++      char pdir[192];
++      snprintf(pdir, sizeof(pdir), "/private/var/db/hakios-metal-cache/%u", (unsigned)uid);
++      snprintf(chosen, sizeof(chosen), "%s/ir3", pdir);
++      if ((mkdir(pdir, 0700) == 0 || errno == EEXIST) &&
++          (mkdir(chosen, 0700) == 0 || errno == EEXIST) &&
++          access(chosen, W_OK | X_OK) == 0) {
++         dir = chosen;
++      } else {
++         snprintf(pdir, sizeof(pdir), "/var/tmp/hakios-metal-cache-%u", (unsigned)uid);
++         snprintf(chosen, sizeof(chosen), "%s/ir3", pdir);
++         if ((mkdir(pdir, 0700) == 0 || errno == EEXIST) &&
++             (mkdir(chosen, 0700) == 0 || errno == EEXIST) &&
++             access(chosen, W_OK | X_OK) == 0) {
++            dir = chosen;
++         }
++      }
++      if (dir)
++         setenv("MESA_SHADER_CACHE_DIR", dir, 0);
++   }
++   const char *renderer = fd_dev_name(compiler->dev_id);
++   uint64_t driver_flags = ir3_shader_debug_hash_key();
++   compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
++   if (!logged) {
++      logged = true;
++      char line[320];
++      snprintf(line, sizeof(line), "ir3-cache[%d]: %s uuid=%s dir=%s\n",
++               getpid(), compiler->disk_cache ? "enabled" : "disabled",
++               timestamp, dir ? dir : "(none)");
++      int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
++      if (fd >= 0) {
++         write(fd, line, strlen(line));
++         close(fd);
++      }
++   }
 +   return;
 +#else
     const char *renderer = fd_dev_name(compiler->dev_id);
     const struct build_id_note *note =
        build_id_find_nhdr_for_addr(ir3_disk_cache_init);
-@@ -55,6 +59,7 @@
+@@ -55,6 +139,7 @@
  
     uint64_t driver_flags = ir3_shader_debug_hash_key();
     compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);

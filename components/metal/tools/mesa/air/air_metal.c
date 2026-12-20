@@ -160,7 +160,73 @@ struct rwa_device {
     * construction: a buffer joins only when something is encoded into it.
     */
    struct rwa_buffer *encoded;
+
+   /* Cached framebuffer state across consecutive draws of the same pass to avoid
+    * redundant pipe->set_framebuffer_state() calls. Invalidated on flush, finish,
+    * dispatch, and when any referenced texture is destroyed.
+    */
+   struct pipe_framebuffer_state last_fb;
+   bool fb_cached;
 };
+
+static bool
+rwa_fb_equal(const struct pipe_framebuffer_state *a, const struct pipe_framebuffer_state *b)
+{
+   if (a->width != b->width || a->height != b->height ||
+       a->nr_cbufs != b->nr_cbufs || a->samples != b->samples)
+      return false;
+   for (unsigned i = 0; i < a->nr_cbufs && i < 8u; i++) {
+      if (a->cbufs[i].texture != b->cbufs[i].texture ||
+          a->cbufs[i].format != b->cbufs[i].format ||
+          a->cbufs[i].level != b->cbufs[i].level ||
+          a->cbufs[i].first_layer != b->cbufs[i].first_layer ||
+          a->cbufs[i].last_layer != b->cbufs[i].last_layer)
+         return false;
+   }
+   return a->zsbuf.texture == b->zsbuf.texture &&
+          a->zsbuf.format == b->zsbuf.format &&
+          a->zsbuf.level == b->zsbuf.level &&
+          a->zsbuf.first_layer == b->zsbuf.first_layer &&
+          a->zsbuf.last_layer == b->zsbuf.last_layer;
+}
+
+static void
+rwa_fb_unbind(struct rwa_device *device)
+{
+   if (!device || !device->pipe || !device->fb_cached)
+      return;
+   device->pipe->set_framebuffer_state(device->pipe,
+                                       &(struct pipe_framebuffer_state){ 0 });
+   memset(&device->last_fb, 0, sizeof(device->last_fb));
+   device->fb_cached = false;
+}
+
+static void
+rwa_fb_set(struct rwa_device *device, const struct pipe_framebuffer_state *fb)
+{
+   if (device->fb_cached && rwa_fb_equal(&device->last_fb, fb))
+      return;
+   device->pipe->set_framebuffer_state(device->pipe, fb);
+   device->last_fb = *fb;
+   device->fb_cached = true;
+}
+
+static void
+rwa_fb_invalidate_res(struct rwa_device *device, const struct pipe_resource *res)
+{
+   if (!device || !device->fb_cached || !res)
+      return;
+   if (device->last_fb.zsbuf.texture == res) {
+      rwa_fb_unbind(device);
+      return;
+   }
+   for (unsigned i = 0; i < device->last_fb.nr_cbufs && i < 8u; i++) {
+      if (device->last_fb.cbufs[i].texture == res) {
+         rwa_fb_unbind(device);
+         return;
+      }
+   }
+}
 
 /*
  * WHAT AN MTLArgumentEncoder LEAVES BEHIND, which is a record and not bytes.
@@ -3059,6 +3125,7 @@ rwa_texture_destroy(struct rwa_texture *texture)
    /* (by its reference count, not destroyed outright: a context that still has the view bound -- or a batch not yet
     * on the GPU, now that draws are not waited for one by one -- holds a reference of its own; destroyed under it,
     * backboardd died in fd6_build_bindless_state on a NULL buffer object, 27 October) */
+   rwa_fb_invalidate_res(texture->device, texture->res);
    if (texture->view)
       pipe_sampler_view_reference(&texture->view, NULL);
    pipe_resource_reference(&texture->res, NULL);
@@ -4709,6 +4776,7 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                   char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
+   rwa_fb_unbind(device);
    device->pipe->flush(device->pipe, &fence, 0);
    if (!fence) {
       if (!required)
@@ -5861,7 +5929,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
          rwa_texture_clear_if_uninit(ct);
       }
    }
-   pipe->set_framebuffer_state(pipe, &fb);
+   rwa_fb_set(any->device, &fb);
    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
       if (!color[i] || !(clear_mask & (1u << i)))
          continue;
@@ -5882,7 +5950,8 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
                   clear_depth ? (double)*clear_depth : 0.0,
                   clear_stencil ? *clear_stencil & 0xff : 0);
    }
-   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+   if (any->device->software)
+      rwa_fb_unbind(any->device);
    return 0;
 }
 
@@ -6245,22 +6314,35 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
       .variable_shared_mem = compute->dynamic_threadgroup || compute->info.imageblock_pixel_bytes
                                 ? variable_shared : 0,
    };
+   rwa_fb_unbind(device);
    pipe->launch_grid(pipe, &grid);
    /* (softpipe: a later draw sampling what this wrote reads its texture tile cache, flushed
     * here as after a draw) */
    if (device->software)
       pipe->flush(pipe, NULL, 0);
 
-   /* Waited for here, and not left to rwa_finish, because this is the call that can
-    * say which dispatch did not come back -- and because the buffers are mapped the
-    * whole time, so a caller that read them before the fence would read what it wrote
-    * and call it a result. rwa_finish is for a caller that wants to wait again, or to
-    * wait for work dispatched through another pipeline of the same device.
+   /* Waited for here on software pipes (or without memory_barrier). On hardware GPUs,
+    * metal_driver.m still finishes the command buffer (needsFinish = YES), so GPU-to-GPU
+    * ordering across launch_grid and unbind_stage's writeback resource_copy_region only
+    * needs stream-order memory barriers instead of two blocking CPU fence waits.
     */
-   int rc = finish_or_say_why(device, true, "dispatch", why, why_size);
-   unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
-   if (rc == 0 && bound.num_back)
-      rc = finish_or_say_why(device, true, "dispatch-writeback", why, why_size);
+   int rc = 0;
+   if (!device->software && pipe->memory_barrier != NULL) {
+      pipe->memory_barrier(pipe, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE |
+                                 PIPE_BARRIER_TEXTURE | PIPE_BARRIER_UPDATE |
+                                 PIPE_BARRIER_FRAMEBUFFER);
+      unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
+      if (bound.num_back) {
+         pipe->memory_barrier(pipe, PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_VERTEX_BUFFER |
+                                    PIPE_BARRIER_INDEX_BUFFER | PIPE_BARRIER_CONSTANT_BUFFER |
+                                    PIPE_BARRIER_UPDATE);
+      }
+   } else {
+      rc = finish_or_say_why(device, true, "dispatch", why, why_size);
+      unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
+      if (rc == 0 && bound.num_back)
+         rc = finish_or_say_why(device, true, "dispatch-writeback", why, why_size);
+   }
    return rc;
 }
 
@@ -6273,8 +6355,10 @@ rwa_finish(struct rwa_device *device, char *why, size_t why_size)
 void
 rwa_flush(struct rwa_device *device)
 {
-   if (device && device->pipe)
+   if (device && device->pipe) {
+      rwa_fb_unbind(device);
       device->pipe->flush(device->pipe, NULL, 0);
+   }
 }
 
 /*
@@ -9953,7 +10037,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          rwa_texture_clear_if_uninit(ct);
       }
    }
-   pipe->set_framebuffer_state(pipe, &fb);
+   rwa_fb_set(device, &fb);
 
    /* The viewport, and now its z as well. Gallium's window depth is
     * clip_z/w * scale[2] + translate[2], and with clip_halfz (the rasterizer state
@@ -10292,12 +10376,12 @@ unbind:
       pipe_sampler_view_reference(&fetch_views[i], NULL);
    if (!render->generated_vertex)
       unbind_stage(device, MESA_SHADER_VERTEX, &vbound);
-   /* The framebuffer is released before the surfaces are destroyed, and both before the
-    * caller's next call, which may be rwa_texture_destroy on one of these attachments:
-    * a context still holding a surface of a freed resource is the same trap as a bound
-    * sampler state (rwa_sampler_destroy).
+   /* The framebuffer stays cached on device->last_fb across consecutive draws of the
+    * same pass; rwa_texture_destroy, rwa_flush, finish_or_say_why, and rwa_dispatch
+    * unbind it before releasing any attachment or submitting work.
     */
-   pipe->set_framebuffer_state(pipe, &(struct pipe_framebuffer_state){ 0 });
+   if (device->software)
+      rwa_fb_unbind(device);
    return rc;
 }
 

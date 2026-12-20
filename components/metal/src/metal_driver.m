@@ -120,7 +120,77 @@ rw_say_slow(const char *what, const char *name, uint64_t t0)
  * shaders run on the processor, how long a frame of the window server's takes and whether it
  * waited for another thread's work first. The first 40 of a process, then one in 50. */
 /* the command buffers run so far: what a no-copy buffer looks at its caller's pages again once per */
+#include <sys/sysctl.h>
 static unsigned rw_commit_epoch;
+static int rw_prof_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *env = getenv("rw_profile");
+		char args[2048];
+		size_t sz = sizeof(args);
+		on = (env != NULL && env[0] == '1') ||
+		     (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) == 0 && strstr(args, "rw_profile=1") != NULL);
+	}
+	return on;
+}
+static struct {
+	uint64_t last_ns, lock_ns, enc_ns, fl_ns, wb_ns, wait_ns, hash_ns, hash_bytes;
+	uint64_t mb_clean_ns, mb_clean_bytes;
+	uint64_t mb_dirty_ns, mb_dirty_bytes, mb_copy_bytes;
+	uint64_t cf_ns, cf_bytes;
+	uint64_t mir_ns, mir_bytes, mir_copy_bytes;
+	size_t top_sz[3];
+	unsigned cb, nb, bl, draws, dispatches, blits, hash_calls;
+	unsigned mb_clean_calls, mb_dirty_calls, cf_calls, cf_dirty_calls, mir_calls;
+	unsigned cf_large_dirty, cf_large_caller;
+	unsigned unaligned_calls, unaligned_allocs;
+} rw_prof;
+static inline void rw_prof_top_size(size_t sz)
+{
+	if (sz == rw_prof.top_sz[0] || sz == rw_prof.top_sz[1] || sz == rw_prof.top_sz[2]) return;
+	if (sz > rw_prof.top_sz[0]) {
+		rw_prof.top_sz[2] = rw_prof.top_sz[1];
+		rw_prof.top_sz[1] = rw_prof.top_sz[0];
+		rw_prof.top_sz[0] = sz;
+	} else if (sz > rw_prof.top_sz[1]) {
+		rw_prof.top_sz[2] = rw_prof.top_sz[1];
+		rw_prof.top_sz[1] = sz;
+	} else if (sz > rw_prof.top_sz[2]) {
+		rw_prof.top_sz[2] = sz;
+	}
+}
+static inline uint64_t rw_now_ns(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) mach_timebase_info(&tb);
+	return mach_absolute_time() * tb.numer / tb.denom;
+}
+static void rw_prof_maybe_log(void)
+{
+	uint64_t now = rw_now_ns();
+	if (rw_prof.last_ns == 0) { rw_prof.last_ns = now; return; }
+	if (rw_prof.cb < 60 && now - rw_prof.last_ns < 1000000000ull) return;
+	rw_print("prof: cb=%u (nb=%u bl=%u) d=%u k=%u b=%u lock=%.1fms enc=%.1fms fl=%.1fms wb=%.1fms wait=%.1fms hash=%.1fms(%uMB/%u)\n",
+	    rw_prof.cb, rw_prof.nb, rw_prof.bl, rw_prof.draws, rw_prof.dispatches, rw_prof.blits,
+	    rw_prof.lock_ns / 1e6, rw_prof.enc_ns / 1e6, rw_prof.fl_ns / 1e6,
+	    rw_prof.wb_ns / 1e6, rw_prof.wait_ns / 1e6, rw_prof.hash_ns / 1e6,
+	    (unsigned)(rw_prof.hash_bytes / (1024u * 1024u)), rw_prof.hash_calls);
+	if (rw_prof.hash_calls != 0 || rw_prof.unaligned_allocs != 0) {
+		rw_print("prof-h: mb_c=%.1fms(%.1fMB/%u) mb_d=%.1fms(%.1fMB/%u cp=%.1fMB) cf=%.1fms(%.1fMB/%u d=%u lg=%u/%u) mir=%.1fms(%.1fMB/%u cp=%.1fMB) unal=%u/%u top=%u,%u,%uKB\n",
+		    rw_prof.mb_clean_ns / 1e6, rw_prof.mb_clean_bytes / (1024.0 * 1024.0), rw_prof.mb_clean_calls,
+		    rw_prof.mb_dirty_ns / 1e6, rw_prof.mb_dirty_bytes / (1024.0 * 1024.0), rw_prof.mb_dirty_calls,
+		    rw_prof.mb_copy_bytes / (1024.0 * 1024.0),
+		    rw_prof.cf_ns / 1e6, rw_prof.cf_bytes / (1024.0 * 1024.0), rw_prof.cf_calls, rw_prof.cf_dirty_calls,
+		    rw_prof.cf_large_dirty, rw_prof.cf_large_caller,
+		    rw_prof.mir_ns / 1e6, rw_prof.mir_bytes / (1024.0 * 1024.0), rw_prof.mir_calls,
+		    rw_prof.mir_copy_bytes / (1024.0 * 1024.0),
+		    rw_prof.unaligned_calls, rw_prof.unaligned_allocs,
+		    (unsigned)(rw_prof.top_sz[0] / 1024u), (unsigned)(rw_prof.top_sz[1] / 1024u), (unsigned)(rw_prof.top_sz[2] / 1024u));
+	}
+	memset(&rw_prof, 0, sizeof(rw_prof));
+	rw_prof.last_ns = now;
+}
 
 static void
 rw_say_slow_buffer(unsigned draws, unsigned dispatches, unsigned blits, uint64_t t_wait,
@@ -1534,8 +1604,8 @@ rw_bisect_within(void)
 	/* ... or of part of a buffer (-[HakiosMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]) */
 	id _copiedFromBuffer;
 	NSUInteger _bufferOffset, _bufferRow;
-	uint64_t _copiedAt, _copiedHash, _copiedBufferEpoch, _copiedSurfaceEpoch;
-	unsigned _copiedStable;
+	uint64_t _copiedAt, _copiedCheckedAt, _copiedHash, _copiedBufferEpoch, _copiedSurfaceEpoch;
+	unsigned _copiedStable, _copiedClean;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
 	MTLTextureSwizzleChannels _swizzle;
 }
@@ -1604,11 +1674,19 @@ rw_bisect_within(void)
 	const void *_callerBytes; /* newBufferWithBytesNoCopy: the caller's pages this is a copy of */
 	uint64_t _callerHash;     /* ... as they were when last copied in */
 	unsigned _callerEpoch;    /* ... and the command buffer that last looked */
+	NSUInteger _cfCacheOffset;/* last copyFromBuffer: range hashed in _cfCacheEpoch */
+	size_t _cfCacheLen;
+	uint64_t _cfCacheHash;
+	unsigned _cfCacheEpoch;
+	bool _cfCacheUseCaller;
+	bool _cfCacheValid;
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
 - (const void *)hakiosCallerBytes;
 - (void)followCallerBytes:(const void *)bytes;
 - (void)mirrorBackToCallerBytes:(NSUInteger)offset length:(NSUInteger)length;
+- (bool)cachedCopyHashForOffset:(NSUInteger)offset length:(size_t)len useCaller:(bool)useCaller hashOut:(uint64_t *)hashOut;
+- (void)noteCopiedRangeOffset:(NSUInteger)offset length:(size_t)len hash:(uint64_t)hash useCaller:(bool)useCaller;
 - (instancetype)initWithDevice:(HakiosMetalDevice *)device
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
@@ -4228,21 +4306,43 @@ static const struct { uint32_t chip; const char *name; } known_chips[] = {
 	return self;
 }
 
-/* every word, for a no-copy buffer's pages: a write the sampled hash steps over would be lost */
+/* every byte, for a no-copy buffer's pages: a write the sampled hash steps over would be lost.
+ * Four independent FNV-1a lanes break the serial multiply latency chain (~3-4x faster at -O1).
+ */
 static uint64_t
 rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 {
-	uint64_t h = 1469598103934665603ull;
-	size_t x;
+	const uint64_t prime = 1099511628211ull;
+	uint64_t h0 = 1469598103934665603ull;
+	uint64_t h1 = 1469598103934665603ull ^ 0x9e3779b97f4a7c15ull;
+	uint64_t h2 = 1469598103934665603ull ^ 0xbf58476d1ce4e5b9ull;
+	uint64_t h3 = 1469598103934665603ull ^ 0x94d049bb133111ebull;
+	size_t x = 0;
 
-	for (x = 0; x + 8 <= length; x += 8) {
+	for (; x + 32 <= length; x += 32) {
+		uint64_t w0, w1, w2, w3;
+
+		memcpy(&w0, bytes + x, 8);
+		memcpy(&w1, bytes + x + 8, 8);
+		memcpy(&w2, bytes + x + 16, 8);
+		memcpy(&w3, bytes + x + 24, 8);
+		h0 = (h0 ^ w0) * prime;
+		h1 = (h1 ^ w1) * prime;
+		h2 = (h2 ^ w2) * prime;
+		h3 = (h3 ^ w3) * prime;
+	}
+	uint64_t h = (h0 ^ ((h1 << 1) | (h1 >> 63))) * prime;
+	h = (h ^ ((h2 << 7) | (h2 >> 57))) * prime;
+	h = (h ^ ((h3 << 13) | (h3 >> 51))) * prime;
+
+	for (; x + 8 <= length; x += 8) {
 		uint64_t w;
 
 		memcpy(&w, bytes + x, 8);
-		h = (h ^ w) * 1099511628211ull;
+		h = (h ^ w) * prime;
 	}
 	for (; x < length; x++) {
-		h = (h ^ bytes[x]) * 1099511628211ull;
+		h = (h ^ bytes[x]) * prime;
 	}
 	return h;
 }
@@ -4252,6 +4352,10 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	_callerBytes = bytes;
 	_callerHash = bytes != NULL ? rw_bytes_hash_all(bytes, _length) : 0;
 	_callerEpoch = rw_commit_epoch;
+	_cfCacheValid = false;
+	if (bytes != NULL && rw_prof_on() && (((uintptr_t)bytes & 4095u) != 0)) {
+		rw_prof.unaligned_allocs++;
+	}
 }
 
 /*
@@ -4265,12 +4369,35 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 - (struct rwa_buffer *)mesaBuffer
 {
 	if (_callerBytes != NULL && _contents != NULL && _callerEpoch != rw_commit_epoch) {
+		uint64_t tp0 = rw_prof_on() ? rw_now_ns() : 0;
 		uint64_t h = rw_bytes_hash_all(_callerBytes, _length);
+		bool dirty = (h != _callerHash);
 
 		_callerEpoch = rw_commit_epoch;
-		if (h != _callerHash) {
+		if (dirty) {
 			memcpy(_contents, _callerBytes, _length);
 			_callerHash = h;
+			_cfCacheValid = false;
+		}
+		if (tp0 != 0) {
+			uint64_t dt = rw_now_ns() - tp0;
+			rw_prof.hash_ns += dt;
+			rw_prof.hash_bytes += _length;
+			rw_prof.hash_calls++;
+			if (((uintptr_t)_callerBytes & 4095u) != 0) {
+				rw_prof.unaligned_calls++;
+			}
+			rw_prof_top_size(_length);
+			if (dirty) {
+				rw_prof.mb_dirty_ns += dt;
+				rw_prof.mb_dirty_bytes += _length;
+				rw_prof.mb_copy_bytes += _length;
+				rw_prof.mb_dirty_calls++;
+			} else {
+				rw_prof.mb_clean_ns += dt;
+				rw_prof.mb_clean_bytes += _length;
+				rw_prof.mb_clean_calls++;
+			}
 		}
 	}
 	return _mesa;
@@ -4281,10 +4408,47 @@ rw_bytes_hash_all(const uint8_t *bytes, size_t length)
 	if (_callerBytes != NULL && _contents != NULL && offset < _length && length > 0) {
 		size_t n = MIN((size_t)length, (size_t)(_length - offset));
 
+		uint64_t tp0 = rw_prof_on() ? rw_now_ns() : 0;
 		memcpy((uint8_t *)_callerBytes + offset, (const uint8_t *)_contents + offset, n);
 		_callerHash = rw_bytes_hash_all(_callerBytes, _length);
+		if (tp0 != 0) {
+			uint64_t dt = rw_now_ns() - tp0;
+			rw_prof.hash_ns += dt;
+			rw_prof.hash_bytes += _length;
+			rw_prof.hash_calls++;
+			rw_prof.mir_ns += dt;
+			rw_prof.mir_bytes += _length;
+			rw_prof.mir_copy_bytes += n;
+			rw_prof.mir_calls++;
+			rw_prof_top_size(_length);
+		}
 		_callerEpoch = rw_commit_epoch;
+		if (_cfCacheValid && offset < _cfCacheOffset + _cfCacheLen &&
+		    _cfCacheOffset < offset + n) {
+			_cfCacheValid = false;
+		}
 	}
+}
+
+- (bool)cachedCopyHashForOffset:(NSUInteger)offset length:(size_t)len useCaller:(bool)useCaller hashOut:(uint64_t *)hashOut
+{
+	if (_cfCacheValid && _cfCacheEpoch == rw_commit_epoch &&
+	    _cfCacheOffset == offset && _cfCacheLen == len &&
+	    _cfCacheUseCaller == useCaller) {
+		*hashOut = _cfCacheHash;
+		return true;
+	}
+	return false;
+}
+
+- (void)noteCopiedRangeOffset:(NSUInteger)offset length:(size_t)len hash:(uint64_t)hash useCaller:(bool)useCaller
+{
+	_cfCacheOffset = offset;
+	_cfCacheLen = len;
+	_cfCacheHash = hash;
+	_cfCacheEpoch = rw_commit_epoch;
+	_cfCacheUseCaller = useCaller;
+	_cfCacheValid = true;
 }
 
 - (void)dealloc
@@ -4714,19 +4878,25 @@ rw_plane_hash(const uint8_t *base, size_t row, size_t rows, size_t bytes)
 
 		if (base != NULL) {
 			size_t len = _bufferRow * rows;
-			const uint8_t *caller = [_copiedFromBuffer isKindOfClass:[HakiosMetalBuffer class]]
-				? [(HakiosMetalBuffer *)_copiedFromBuffer hakiosCallerBytes]
-				: NULL;
+			HakiosMetalBuffer *hbuf = [_copiedFromBuffer isKindOfClass:[HakiosMetalBuffer class]]
+				? (HakiosMetalBuffer *)_copiedFromBuffer
+				: nil;
+			const uint8_t *caller = hbuf != nil ? [hbuf hakiosCallerBytes] : NULL;
 
 			[self getBytes:base + _bufferOffset bytesPerRow:_bufferRow
 			    fromRegion:MTLRegionMake2D(0, 0, _shape.width, rows) mipmapLevel:0];
-			[(HakiosMetalBuffer *)_copiedFromBuffer mirrorBackToCallerBytes:_bufferOffset length:len];
+			[hbuf mirrorBackToCallerBytes:_bufferOffset length:len];
 			if (caller != NULL && _bufferOffset + len <= [_copiedFromBuffer length]) {
 				_copiedHash = rw_bytes_hash_all(caller + _bufferOffset, len);
+				[hbuf noteCopiedRangeOffset:_bufferOffset length:len hash:_copiedHash useCaller:true];
 			} else {
 				_copiedHash = rw_bytes_hash_all(base + _bufferOffset, len);
+				[hbuf noteCopiedRangeOffset:_bufferOffset length:len hash:_copiedHash useCaller:false];
 			}
 			_copiedBufferEpoch = rw_commit_epoch;
+			_copiedAt = mach_absolute_time();
+			_copiedCheckedAt = _copiedAt;
+			_copiedClean = 0;
 		}
 		return;
 	}
@@ -4820,34 +4990,94 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	if (_copiedAt != 0 && _copiedBufferEpoch == rw_commit_epoch) {
 		return;
 	}
-	(void)[buffer mesaBuffer];
-	const uint8_t *base = [buffer contents];
+	size_t rows = _shape.height ? _shape.height : 1;
+	size_t len = row * rows;
+	HakiosMetalBuffer *hbuf = [buffer isKindOfClass:[HakiosMetalBuffer class]]
+		? (HakiosMetalBuffer *)buffer
+		: nil;
+	const uint8_t *caller = hbuf != nil ? [hbuf hakiosCallerBytes] : NULL;
+	bool use_caller = (caller != NULL && offset <= [buffer length] &&
+			   len <= [buffer length] - offset);
+	const uint8_t *base = NULL;
 
-	if (base == NULL) {
-		return;
+	if (!use_caller) {
+		(void)[buffer mesaBuffer];
+		base = [buffer contents];
+		if (base == NULL) {
+			return;
+		}
 	}
 	if (_copiedFromBuffer == nil) {
 		_copiedFromBuffer = [buffer retain];
 		_bufferOffset = offset;
 		_bufferRow = row;
 	}
-	size_t rows = _shape.height ? _shape.height : 1;
-	size_t len = row * rows;
-	const uint8_t *caller = [buffer isKindOfClass:[HakiosMetalBuffer class]]
-		? [(HakiosMetalBuffer *)buffer hakiosCallerBytes]
-		: NULL;
-	const uint8_t *src = (caller != NULL && offset + len <= [buffer length])
-		? caller + offset
-		: base + offset;
-	uint64_t h = rw_bytes_hash_all(src, len);
+	const uint8_t *src = use_caller ? caller + offset : base + offset;
+	bool prof_on = rw_prof_on() != 0;
+	bool is_large = (len >= (1024u * 1024u));
+	uint64_t now = 0;
+	if (_copiedAt != 0 && is_large && use_caller && _copiedClean >= 4) {
+		static mach_timebase_info_data_t tb;
+		if (tb.denom == 0) {
+			mach_timebase_info(&tb);
+		}
+		now = mach_absolute_time();
+		uint64_t since_check_ns = _copiedCheckedAt != 0
+			? (now - _copiedCheckedAt) * tb.numer / tb.denom
+			: UINT64_MAX;
+		uint64_t since_change_ns = (now - _copiedAt) * tb.numer / tb.denom;
+		uint64_t interval_ns = since_change_ns >= 2000000000ull
+			? 250000000ull
+			: 100000000ull;
+		if (since_check_ns < interval_ns) {
+			_copiedBufferEpoch = rw_commit_epoch;
+			return;
+		}
+	}
+	if (prof_on && is_large && use_caller) {
+		rw_prof.cf_large_caller++;
+	}
+	uint64_t h = 0;
+	bool cache_hit = (hbuf != nil &&
+			  [hbuf cachedCopyHashForOffset:offset length:len useCaller:use_caller hashOut:&h]);
+	if (!cache_hit) {
+		uint64_t tp0 = prof_on ? rw_now_ns() : 0;
+		h = rw_bytes_hash_all(src, len);
+		if (tp0 != 0) {
+			uint64_t dt = rw_now_ns() - tp0;
+			rw_prof.hash_ns += dt;
+			rw_prof.hash_bytes += len;
+			rw_prof.hash_calls++;
+			rw_prof.cf_ns += dt;
+			rw_prof.cf_bytes += len;
+			rw_prof.cf_calls++;
+			rw_prof_top_size(len);
+		}
+		if (hbuf != nil) {
+			[hbuf noteCopiedRangeOffset:offset length:len hash:h useCaller:use_caller];
+		}
+	}
+	bool dirty = (_copiedAt == 0 || h != _copiedHash);
+	if (dirty && prof_on) {
+		rw_prof.cf_dirty_calls++;
+		if (is_large) {
+			rw_prof.cf_large_dirty++;
+		}
+	}
 	_copiedBufferEpoch = rw_commit_epoch;
-	if (_copiedAt != 0 && h == _copiedHash) {
+	if (!dirty) {
+		if (is_large && use_caller) {
+			_copiedClean++;
+			_copiedCheckedAt = now != 0 ? now : mach_absolute_time();
+		}
 		return;
 	}
 	[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, rows) mipmapLevel:0
 		  withBytes:src bytesPerRow:row];
 	_copiedHash = h;
 	_copiedAt = mach_absolute_time();
+	_copiedCheckedAt = _copiedAt;
+	_copiedClean = 0;
 }
 
 - (struct rwa_texture *)mesaTexture
@@ -5088,6 +5318,8 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 				t->_bufferOffset = _bufferOffset;
 				t->_bufferRow = _bufferRow;
 				t->_copiedHash = _copiedHash;
+				t->_copiedAt = _copiedAt;
+				t->_copiedBufferEpoch = _copiedBufferEpoch;
 			}
 		}
 	}
@@ -6339,7 +6571,30 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 			}
 		} else if (!work->clearOnly) {
 			dispatches++;
-			needsFinish = YES;
+			if (!needsFinish) {
+				for (unsigned i = 0; i < work->textureCount && i < RW_MAX_BUFFERS; i++) {
+					if ([work->textures[i] isKindOfClass:[HakiosMetalTexture class]]) {
+						HakiosMetalTexture *t = (HakiosMetalTexture *)work->textures[i];
+						if ((t->_copiedFrom != NULL || t->_copiedFromBuffer != nil) &&
+						    (t->_shape.usage == 0 ||
+						     (t->_shape.usage & (MTLTextureUsageShaderWrite | 0x20u /* MTLTextureUsageShaderAtomic */)))) {
+							needsFinish = YES;
+							break;
+						}
+					}
+				}
+			}
+			if (!needsFinish) {
+				for (unsigned i = 0; i < work->count && i < RW_MAX_BUFFERS; i++) {
+					if ([work->buffers[i] isKindOfClass:[HakiosMetalBuffer class]]) {
+						HakiosMetalBuffer *buf = (HakiosMetalBuffer *)work->buffers[i];
+						if ([buf hakiosCallerBytes] != NULL) {
+							needsFinish = YES;
+							break;
+						}
+					}
+				}
+			}
 		} else if (!needsFinish) {
 			for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
 				if ([work->color[i] isKindOfClass:[HakiosMetalTexture class]]) {
@@ -6452,6 +6707,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		}
 	}
 	/* the draws of this command buffer, submitted together and waited for once (rwa_draw_wait(false)) */
+	uint64_t tp_fl0 = rw_prof_on() ? rw_now_ns() : 0;
 	BOOL didNonBlockingFlush = NO;
 	if (!needsFinish && mesa.flush != NULL && [_work count] != 0) {
 		MESA_VOID(flush, [[_queue device] mesaDevice]);
@@ -6473,6 +6729,7 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 		goto done;
 	}
 	/* the surfaces this buffer drew into through copies of them, written back (-writeBackToSurface) */
+	uint64_t tp_fl1 = tp_fl0 ? rw_now_ns() : 0;
 	if (didNonBlockingFlush) {
 		_status = RW_CB_SCHEDULED;
 		goto done;
@@ -6544,6 +6801,21 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	}
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 done:
+	if (tp_fl0) {
+		uint64_t tp_end = rw_now_ns();
+		mach_timebase_info_data_t tb;
+		mach_timebase_info(&tb);
+		uint64_t tw = t_wait * tb.numer / tb.denom, t0n = t0 * tb.numer / tb.denom;
+		uint64_t fl1 = tp_fl1 ? tp_fl1 : tp_end;
+		rw_prof.cb++;
+		if (didNonBlockingFlush) rw_prof.nb++; else rw_prof.bl++;
+		rw_prof.draws += draws; rw_prof.dispatches += dispatches; rw_prof.blits += blits;
+		rw_prof.lock_ns += (t0n > tw) ? (t0n - tw) : 0;
+		rw_prof.enc_ns += (tp_fl0 > t0n) ? (tp_fl0 - t0n) : 0;
+		rw_prof.fl_ns += (fl1 > tp_fl0) ? (fl1 - tp_fl0) : 0;
+		rw_prof.wb_ns += (tp_end > fl1) ? (tp_end - fl1) : 0;
+		rw_prof_maybe_log();
+	}
 	rw_pipe_leave();
 	rw_say_slow_buffer(draws, dispatches, blits, t_wait, t0);
 	/* The queue's slot goes back here and on every way out of this method, a failed draw
@@ -6982,7 +7254,9 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 		return;
 	}
 	rw_pipe_enter();
+	uint64_t tw0 = rw_prof_on() ? rw_now_ns() : 0;
 	int unfinished = MESA(finish, [[_queue device] mesaDevice], why, sizeof(why));
+	if (tw0) rw_prof.wait_ns += rw_now_ns() - tw0;
 	rw_pipe_leave();
 	if (unfinished != 0) {
 		rw_print("THE GPU DID NOT FINISH: %s\n", why);
