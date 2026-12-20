@@ -11,17 +11,17 @@ This roadmap tracks verified milestones and prioritized next steps for the OnePl
 - **Direct zero-copy scanout (`2f5e81c8`):** Adds `dodge_direct=1/2` zero-copy display scanout bypassing redundant framebuffer copies.
 - **Symmetric Status Bar alignment (`6b976539`):** Replaces the inactive CenterX constraint in DynamicSplit `SquishyLayout` horizontal regions with leading and trailing anchors pinned at `+/- 30.0 pt`, verified visually and via `ios26_sb_fix_v4.log` (`12` `applied#`, `0` skips/crashes, clean quiesce).
 - **Phantom home-exit / delayed swipe fix (`253cde75`):** Removes the delayed `rwtouch` swipe from `darwin/userland/rc.jobs.ssh`, updates `EDGE_SIDE`/`EDGE_TOP`/`EDGE_BOTTOM` in `userland/userland/src/inject.c` to `480x1056 pt`, and adds EE0 SPMI owner/bounds checks, RPMh locking, and decode/bringup guards in `drivers/board/synaptics.c` (`ios26_touch_v1.log`, `payload-touch-v2.bin`).
+- **Metal perf `v14` & custom wallpaper (`perf/ir3-cache-and-profile`):** Enables Mesa `ir3` disk cache, adds 4-lane FNV-1a buffer hashing, `_cfCache*` dedup with bounded adaptive throttle, `last_fb` caching, async `rwa_dispatch_buffers()` memory barriers, narrowed `needsFinish`, and a `rw_profile=1`-gated CPU draw phase profiler (`air_draw_prof.inc`). Adds optional `/hakios/wallpaper.jpg` (`CUSTOM_WALLPAPER`) restricted to the background layer (`ctx.level < 0.0`) to prevent foreground occlusion (`ios26_60fps_v14.log`: `p50 18.0 ms`, `ALL` FPS `44.3 / 46.1`, `0` panics/crashes/pre-cut GPU errors).
 
 ## P1 — Functional & UI Bugs
 
-- **`Stripe` wallpaper Lock Screen crop/offset:** Fix `components/wallpaper/inject_wallpaper.m` so `renderInContext:` accounts for layer transforms instead of cropping to model-layer `bounds` and stops permanently hiding `CAShapeLayer` instances.
 - **Alert slider / Settings bell UI race:** Fix the race condition where toggling the physical alert slider back to Ring while Settings is animating a prior Silent transition allows the delayed animation to overwrite the final state.
 
 ## P2 — Power, Thermals & 60 FPS Pacing
 
 - **Dynamic `cpufreq` governor:** Layer a dynamic frequency governor on top of `scmi_perf.c` with load/touch boost, idle drop-down, and battery thermal capping rather than holding a static frequency cap.
 - **Screen-off power transition:** Implement `kFBMethodRequestPowerChange` (selector 12) for clean screen-off handling and verify `dd_restore()` and `dodge_refresh_restore()` sequencing on wake.
-- **End-to-end 60 FPS frame-pacing audit:** Profile Metal command submission, direct scanout timing, and shader compilation stalls to stabilize frame delivery at a consistent 60 FPS.
+- **End-to-end 60 FPS frame-pacing audit:** Follow-up branch targets Control Center `fd6_draw_vbo` overhead, CPU/GPU clock scaling, `iconservicesagent` stalls, and a read-only Fossilize shader cache on top of the verified `v14` baseline.
 
 ## P3 — Targeted Architectural Refactors (Audit-First, Responsibility-Based)
 

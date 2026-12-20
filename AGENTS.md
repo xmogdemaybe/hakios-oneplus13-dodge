@@ -45,5 +45,5 @@ Before marking a milestone ready to merge into `common`, verify the affected are
 
 - **GPU / UI:** SF Symbols render cleanly, Status Bar leading/trailing regions align symmetrically without clipping, direct scanout (`dodge_direct=2`) and frame pacing remain stable without HFI timeouts or panics, and SpringBoard / Lock Screen transitions succeed cleanly.
 - **Touch / Gestures:** Synaptics S3910 reports no malformed packets (`bad=0`), slot lifecycle stays clean across presses and wake cycles, and no phantom home-exit swipes occur.
-- **Wallpaper / Lock Screen:** Lock Screen and Home Screen wallpaper geometry renders cleanly without unexpected cropping or disappearing layers.
+- **Wallpaper / Lock Screen:** Lock Screen and Home Screen wallpaper geometry (including optional `/hakios/wallpaper.jpg` on the background layer `ctx.level < 0.0`) renders cleanly without cropping, occlusion, or frame-pacing stutters.
 - **Build / Checks:** `make lint boards-check kconfig-check docs-check` and `bash ./tools/check-publishable.sh` exit `0`, and `kernel/verify.sh` passes whenever kernel patches are touched.
