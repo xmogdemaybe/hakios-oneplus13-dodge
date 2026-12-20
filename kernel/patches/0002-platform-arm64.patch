@@ -276,6 +276,21 @@ diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
  #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
  
  	*commpage_bits |= bits;
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -92,7 +92,10 @@ do_cpuid(void)
+ #if defined(HAS_APPLE_PAC)
+ 	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8E;
+ #else /* defined(HAS_APPLE_PAC) */
+-	cpuid_cpu_info.arm_info.arm_arch = CPU_ARCH_ARMv8;
++	uint32_t arm64e = 1;
++
++	PE_parse_boot_argn("arm64e", &arm64e, sizeof(arm64e));
++	cpuid_cpu_info.arm_info.arm_arch = arm64e ? CPU_ARCH_ARMv8E : CPU_ARCH_ARMv8;
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ #else /* (__ARM_ARCH__ != 8) */
 diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
 --- a/osfmk/arm/machine_cpuid.c
 +++ b/osfmk/arm/machine_cpuid.c
