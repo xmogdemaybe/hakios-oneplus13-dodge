@@ -89,9 +89,13 @@ pmih_spmi_read(uint16_t ppid, uint16_t reg, uint8_t *bytes, uint32_t count)
 	}
 	obs = hakios_spmi_observer(&pmih_arb, pmih_periph[slot].apid);
 	for (int tries = 0; tries < 15; tries++) {
-		hakios_spmi_lock();
+		if (!leaving) {
+			hakios_spmi_lock();
+		}
 		problem = hakios_spmi_read(obs, (uint8_t)(reg & 0xff), bytes, count);
-		hakios_spmi_unlock();
+		if (!leaving) {
+			hakios_spmi_unlock();
+		}
 		if (problem == NULL || !pmih_retryable(problem)) {
 			break;
 		}
@@ -117,9 +121,13 @@ pmih_spmi_write(uint16_t ppid, uint16_t reg, const uint8_t *bytes, uint32_t coun
 		return "the peripheral's write channel is not mapped";
 	}
 	for (int tries = 0; tries < 15; tries++) {
-		hakios_spmi_lock();
+		if (!leaving) {
+			hakios_spmi_lock();
+		}
 		problem = hakios_spmi_write_bytes(pmih_periph[slot].channel, (uint8_t)(reg & 0xff), bytes, count);
-		hakios_spmi_unlock();
+		if (!leaving) {
+			hakios_spmi_unlock();
+		}
 		if (problem == NULL || !pmih_retryable(problem)) {
 			break;
 		}
