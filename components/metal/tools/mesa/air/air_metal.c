@@ -6373,6 +6373,8 @@ rwa_flush(struct rwa_device *device)
    }
 }
 
+#include "air_fence.inc"
+
 /*
  * ---------------------------------------------------------------------------------------
  * Drawing.

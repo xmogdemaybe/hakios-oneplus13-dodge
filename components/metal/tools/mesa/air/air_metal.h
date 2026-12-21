@@ -34,6 +34,7 @@ struct rwa_buffer;
 struct rwa_texture;
 struct rwa_sampler;
 struct rwa_compute;
+struct rwa_fence;
 
 /* What Metal must be told about a compiled compute pipeline. The first three are protocol
  * requirements of MTLComputePipelineState that Metal's own base class answers with nothing
@@ -687,6 +688,12 @@ int rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings 
 int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
 /* Submit everything recorded so far without waiting on a fence. */
 void rwa_flush(struct rwa_device *device);
+/* Submit everything recorded so far and return an opaque fence (or NULL if none). */
+struct rwa_fence *rwa_flush_fence(struct rwa_device *device);
+/* Wait for a fence returned by rwa_flush_fence (ctx = NULL, safe outside rw_pipe_lock). 0 or -1. */
+int rwa_fence_wait(struct rwa_device *device, struct rwa_fence *fence);
+/* Release a fence returned by rwa_flush_fence (call under rw_pipe_lock). */
+void rwa_fence_release(struct rwa_device *device, struct rwa_fence *fence);
 /* whether rwa_render_draw waits for each draw (default true; a driver that calls rwa_finish once a command buffer sets false) */
 void rwa_draw_wait(int wait);
 

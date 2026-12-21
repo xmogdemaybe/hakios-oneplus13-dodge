@@ -848,11 +848,37 @@ static struct {
 	void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 	int (*finish)(struct rwa_device *, char *, size_t);
 	void (*flush)(struct rwa_device *);
+	struct rwa_fence *(*flush_fence)(struct rwa_device *);
+	int (*fence_wait)(struct rwa_device *, struct rwa_fence *);
+	void (*fence_release)(struct rwa_device *, struct rwa_fence *);
 	void (*draw_wait)(int);
 	void (*constants_register)(const void *, size_t, const struct rwa_constant *, unsigned);
 	/* rwa_linked_register: what a pipeline links into a stage (MTLLinkedFunctions) */
 	void (*linked_register)(const void *, size_t, const struct rw_linked_function *, unsigned);
 } mesa;
+
+static inline bool
+rw_async_fence_enabled(void)
+{
+	return mesa.flush_fence != NULL && mesa.fence_wait != NULL && mesa.fence_release != NULL;
+}
+
+static void
+rw_async_fence_log_once(void)
+{
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		if (rw_async_fence_enabled()) {
+			rw_print("async fence completion enabled\n");
+		} else {
+			rw_print("async fence completion disabled (fallback to sync): "
+			         "flush_fence=%d fence_wait=%d fence_release=%d\n",
+			         mesa.flush_fence != NULL, mesa.fence_wait != NULL,
+			         mesa.fence_release != NULL);
+		}
+	});
+}
 
 /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
  * no library worth loading, and the device object still has to exist. */
@@ -925,7 +951,11 @@ mesa_available(void)
 	*(void **)&mesa.depth_stencil_destroy = dlsym(mesa.handle, "rwa_depth_stencil_destroy");
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
 	*(void **)&mesa.flush = dlsym(mesa.handle, "rwa_flush");
+	*(void **)&mesa.flush_fence = dlsym(mesa.handle, "rwa_flush_fence");
+	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
+	*(void **)&mesa.fence_release = dlsym(mesa.handle, "rwa_fence_release");
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
+	rw_async_fence_log_once();
 	*(void **)&mesa.constants_register = dlsym(mesa.handle, "rwa_constants_register");
 	*(void **)&mesa.linked_register = dlsym(mesa.handle, "rwa_linked_register");
 	/* the lock on the library's Gallium context, handed to it: with it a render pipeline is
@@ -6273,11 +6303,27 @@ enum {
 	RW_CB_ERROR        = 5,
 };
 
+enum {
+	RW_CB_PHASE_OPEN      = 0,
+	RW_CB_PHASE_COMMITTED = 1,
+	RW_CB_PHASE_SCHEDULED = 2,
+	RW_CB_PHASE_FINISHED  = 3,
+};
+
+@class HakiosMetalCommandBuffer;
+@interface HakiosMetalCommandBuffer (AsyncCompletion)
+- (void)hakiosCompleteLaterWithFence:(struct rwa_fence *)fence device:(struct rwa_device *)device;
+- (void)hakiosAddScheduled:(void (^)(id))handler;
+- (void)hakiosAddCompleted:(void (^)(id))handler;
+- (BOOL)hakiosAwaitCompletion;
+@end
+
 @implementation HakiosMetalCommandBuffer {
 	HakiosMetalCommandQueue *_queue;
 	NSMutableArray *_work;
 	NSError *_error;
 	NSUInteger _status;
+	int _phase;
 	BOOL _owesSlot;                 /* this buffer holds one of the queue's slots */
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
 	NSMutableArray *_signals;       /* { event, value } pairs, set once the work is done */
@@ -6396,7 +6442,7 @@ enum {
 
 - (id)device       { return [_queue device]; }
 - (id)commandQueue { return _queue; }
-- (NSUInteger)status { return _status; }
+- (NSUInteger)status { return __atomic_load_n(&_status, __ATOMIC_ACQUIRE); }
 - (NSError *)error { return _error; }
 - (BOOL)retainedReferences { return YES; }
 
@@ -6709,11 +6755,20 @@ rw_run_blit(HakiosMetalWork *w, char *why, size_t size)
 	/* the draws of this command buffer, submitted together and waited for once (rwa_draw_wait(false)) */
 	uint64_t tp_fl0 = rw_prof_on() ? rw_now_ns() : 0;
 	BOOL didNonBlockingFlush = NO;
-	if (!needsFinish && mesa.flush != NULL && [_work count] != 0) {
-		MESA_VOID(flush, [[_queue device] mesaDevice]);
+	struct rwa_fence *submissionFence = NULL;
+	BOOL useAsyncCompletion = rw_async_fence_enabled();
+	struct rwa_device *mesaDev = [[_queue device] mesaDevice];
+	if (useAsyncCompletion) {
+		__atomic_store_n(&_phase, RW_CB_PHASE_COMMITTED, __ATOMIC_RELEASE);
+	}
+	if (!needsFinish && useAsyncCompletion && [_work count] != 0) {
+		submissionFence = MESA(flush_fence, mesaDev);
+		didNonBlockingFlush = YES;
+	} else if (!needsFinish && mesa.flush != NULL && [_work count] != 0) {
+		MESA_VOID(flush, mesaDev);
 		didNonBlockingFlush = YES;
 	} else if (mesa.draw_wait != NULL && mesa.finish != NULL && [_work count] != 0 &&
-	    MESA(finish, [[_queue device] mesaDevice], why, sizeof(why)) != 0) {
+	    MESA(finish, mesaDev, why, sizeof(why)) != 0) {
 		static uint32_t said;
 		uint32_t n = __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED);
 
@@ -6824,7 +6879,11 @@ done:
 	[self hakiosReturnSlot];
 	/* and only then the handlers, so that a handler which makes the next command buffer
 	 * is not waiting for a slot this one still holds */
-	[self hakiosDeliverHandlers];
+	if (useAsyncCompletion) {
+		[self hakiosCompleteLaterWithFence:submissionFence device:mesaDev];
+	} else {
+		[self hakiosDeliverHandlers];
+	}
 }
 
 /* A draw, built out of what the encoder recorded. Separate from the dispatch loop because the
@@ -7250,6 +7309,9 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 {
 	char why[512] = { 0 };
 
+	if (rw_async_fence_enabled() && [self hakiosAwaitCompletion]) {
+		return;
+	}
 	if (_status == RW_CB_ERROR) {
 		return;
 	}
@@ -7307,6 +7369,10 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 	if (handler == NULL) {
 		return;
 	}
+	if (rw_async_fence_enabled()) {
+		[self hakiosAddScheduled:handler];
+		return;
+	}
 	/* scheduled or further, an error included (3, 4, 5): the work this handler is about has
 	 * already run, so it is delivered rather than kept */
 	if (_status >= RW_CB_SCHEDULED) {
@@ -7322,6 +7388,10 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 - (void)addCompletedHandler:(void (^)(id))handler
 {
 	if (handler == NULL) {
+		return;
+	}
+	if (rw_async_fence_enabled()) {
+		[self hakiosAddCompleted:handler];
 		return;
 	}
 	if (_status >= RW_CB_SCHEDULED) {
@@ -7408,6 +7478,8 @@ rw_say_sync_inputs(HakiosMetalWork *work)
 
 
 @end
+
+#include "metal_completion.inc"
 
 @implementation HakiosMetalRenderEncoder {
 	HakiosMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
