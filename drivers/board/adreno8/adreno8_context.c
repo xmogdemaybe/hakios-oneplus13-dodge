@@ -30,7 +30,7 @@
  * a wait for a timestamp fails only after the end-of-pipe timestamp has stood still this long.
  * A real hang is reported by the GMU (HFI 150) and ends the wait through the completion poll. */
 #define CONTEXT_STALL_NS 30000000000ULL
-#define CONTEXT_INFLIGHT_MAX 8u
+#define CONTEXT_INFLIGHT_MAX 32u
 #define CONTEXT_CONSUME_NS 20000000ULL
 
 enum context_state { CONTEXT_COLD, CONTEXT_PREPARED, CONTEXT_REGISTERED, CONTEXT_FAILED };
@@ -168,7 +168,7 @@ adreno8_context_done(uint32_t timestamp)
 		if (!context_queue_indices(&read, &write)) return false;
 		context_checked = now;
 	}
-	adreno8_settle();
+	/* context_timestamp_view is ml_io_map_wcomb() (uncached), so ldr observes GPU EOP writes directly. */
 	uint32_t eop = adreno8_rd(context_timestamp_view + CONTEXT_EOP);
 	if ((int32_t)(context_last - eop) < 0) return context_fail("EOP exceeds submitted timestamp");
 	return (int32_t)(eop - timestamp) >= 0;

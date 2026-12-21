@@ -37,7 +37,7 @@ static LCK_MTX_DECLARE(adreno8_dvfs_mtx, &adreno8_dvfs_lock_group);
 static bool adreno8_dvfs_ready, adreno8_dvfs_stopping;
 uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 800;
 static uint32_t adreno8_speed_now = 1, adreno8_speed_changes, adreno8_speed_limit;
-static uint32_t adreno8_thermal_limit, adreno8_cool_ticks, adreno8_batt_state, adreno8_report_changes;
+static uint32_t adreno8_thermal_limit, adreno8_cool_ticks, adreno8_batt_state, adreno8_batt_cap_cached, adreno8_report_changes;
 static int32_t adreno8_peak_t = SPEED_TENTHS_NONE;
 static uint64_t adreno8_speed_ticked, adreno8_speed_busy_seen, adreno8_speed_light_since;
 static uint64_t adreno8_cut_log_at, adreno8_report_since, adreno8_time_ns[17];
@@ -162,6 +162,7 @@ adreno8_speed_tick(void)
 		(void)PE_parse_boot_argn("adreno8_speed_unthrottled", &unthrottled, sizeof(unthrottled));
 		adreno8_speed_limit = unthrottled ? adreno8_speed_asked : MIN(adreno8_speed_asked, SPEED_SAFE_MAX);
 		adreno8_thermal_limit = adreno8_speed_limit;
+		adreno8_batt_cap_cached = adreno8_speed_limit;
 	}
 	floor = adreno8_speed_floor < 1 ? 1 :
 	    adreno8_speed_floor > adreno8_speed_asked ? adreno8_speed_asked : adreno8_speed_floor;
@@ -174,7 +175,7 @@ adreno8_speed_tick(void)
 	if (adreno8_speed_ticked != 0)
 		absolutetime_to_nanoseconds(now - adreno8_speed_ticked, &since);
 	if (adreno8_speed_ticked != 0 && since < SPEED_TICK_NS) {
-		batt_cap = adreno8_dvfs_batt_cap(step_floor, adreno8_speed_limit);
+		batt_cap = adreno8_batt_cap_cached;
 		eff_limit = MIN(MIN(adreno8_speed_limit, adreno8_thermal_limit), batt_cap);
 		if (!touch_boost || adreno8_speed_now >= eff_limit)
 			return;
@@ -186,7 +187,8 @@ adreno8_speed_tick(void)
 		adreno8_speed_ticked = now;
 		adreno8_speed_busy_seen = adreno8_retired_total;
 		adreno8_dvfs_thermal_update(now, adreno8_speed_limit);
-		batt_cap = adreno8_dvfs_batt_cap(step_floor, adreno8_speed_limit);
+		adreno8_batt_cap_cached = adreno8_dvfs_batt_cap(step_floor, adreno8_speed_limit);
+		batt_cap = adreno8_batt_cap_cached;
 		eff_limit = MIN(MIN(adreno8_speed_limit, adreno8_thermal_limit), batt_cap);
 	}
 	if (raw_permille >= SPEED_UP_PERMILLE || touch_boost) {

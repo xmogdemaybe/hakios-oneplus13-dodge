@@ -59,7 +59,7 @@
  *                  touchscreen=0 and a host cold reset after any register write
  * adreno8_speed=N     fastest GX speed: 1 (160 MHz) stays at 160 MHz; 2 (222 MHz) or 3 (342 MHz)
  *                  lets the speed follow load and touches from 160 MHz up to it (adreno8_speed_tick)
- * adreno8_inflight=N  submissions the context queue may hold ahead of the GPU, 1 to 8 (default 4);
+ * adreno8_inflight=N  submissions the context queue may hold ahead of the GPU, 1 to 32 (default 16);
  *                  1 waits for each submission before the next, as stage 23 first did
  * adreno8_gmuclk=1    retain CX/MX votes, initialize GMU 650/HUB 200 MHz, then GMU 500
  *                  after START; requires touchscreen=0 wfi=0 wfe_mode=0; default uses the crystal
@@ -91,7 +91,7 @@ uint32_t adreno8_skip_steps, adreno8_pause_ms = 0, adreno8_fine, adreno8_watch_s
 
 uint32_t adreno8_speed_asked;                  /* adreno8_speed: the speed once drawing, 1 the slowest (adreno8_speed_tick) */
 
-uint32_t adreno8_inflight = 4;                 /* adreno8_inflight (adreno8_context_submit) */
+uint32_t adreno8_inflight = 16;                /* adreno8_inflight (adreno8_context_submit) */
 
 uint32_t adreno8_gmu_from_pll;                 /* adreno8_gmuclk */
 

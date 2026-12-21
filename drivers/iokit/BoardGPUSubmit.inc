@@ -14,6 +14,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	uint64_t began, nanos, again;
 	struct gpu_garbage garbage = {};
 	IOReturn ret = kIOReturnBadArgument;
+	bool did_flush = false;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
 		if (gpuRefusalSaid()) {
@@ -162,6 +163,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
 			gpuFlushPhysical(b->memory, b->size);
 			gGPUStat.flushed += b->size;
+			did_flush = true;
 			continue;
 		} else if (!(b->flags & GPU_BUFFER_HOST) && (!b->seen || !gGPUCached)) {
 			continue;               /* (a kHakiosHost buffer is the program's cached memory: pushed out every time) */
@@ -171,13 +173,17 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				uint64_t bytes = b->flushSize ? b->flushSize : b->size;
 				gpuFlushPhysical(b->memory, bytes);
 				gGPUStat.flushed += bytes;
+				did_flush = true;
 			}
 			continue;               /* (no kernel mapping: flushed by physical segments when non-coherent) */
 		}
 		hakios_gpu_to_memory(b->kernel, b->flushSize ? b->flushSize : b->size);
 		gGPUStat.flushed += b->flushSize ? b->flushSize : b->size;
+		did_flush = true;
 	}
-	hakios_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
+	if (did_flush) {
+		hakios_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
+	}
 	gGPUStat.flushing += mach_absolute_time() - began;
 	gGPUStat.buffers += request->nr_bos;
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
