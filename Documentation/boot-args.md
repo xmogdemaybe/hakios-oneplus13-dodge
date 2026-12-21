@@ -309,7 +309,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `scmi_perf` | scmi_perf=2 each domain is also asked for its highest level (the UI is drawn by the CPUs); the level it was found at stays the floor that thermal=2 holds it back to |
-| `scmi_perf_mhz` | scmi_perf_mhz=N optional ceiling in MHz for scmi_perf=2 (0: unlimited, full SCMI level table) |
+| `scmi_perf_mhz` | scmi_perf_mhz=N optional ceiling in MHz for scmi_perf=2/3 (0: unlimited, full SCMI level table) |
 
 ### `bsd/dev/board/thermal.c`
 
