@@ -31,6 +31,7 @@ extern void hakios_bt_wcn7850_init(void);
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
+extern void hakios_tsens_init(void);            /* bsd/dev/board/thermal.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
@@ -90,6 +91,9 @@ hakios_drivers_init(void)
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
 
 	/* the processor */
+	if (CONFIG_QCOM_THERMAL) {
+		hakios_tsens_init();      /* shared TSENS mapping before governor starts */
+	}
 	if (CONFIG_QCOM_SCMI_PERF) {
 		hakios_scmi_perf_init();  /* firmware performance levels and limits */
 	}

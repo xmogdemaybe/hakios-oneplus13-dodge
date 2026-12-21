@@ -193,11 +193,16 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 
 /* when a finger last touched the screen, in absolute time */
 uint64_t hakios_touch_last;
+extern void hakios_scmi_perf_touch(uint64_t prev, uint64_t now);
 
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	hakios_touch_last = mach_absolute_time();
+	uint64_t prev = __atomic_load_n(&hakios_touch_last, __ATOMIC_RELAXED);
+	uint64_t now = mach_absolute_time();
+
+	__atomic_store_n(&hakios_touch_last, now, __ATOMIC_RELAXED);
+	hakios_scmi_perf_touch(prev, now);
 	touch_post(type, finger, x, y, true);
 }
 

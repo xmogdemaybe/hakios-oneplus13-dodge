@@ -6,7 +6,8 @@
  *   scmi_perf=1   the levels and limits are logged, nothing changed (thermal=2 is given no domain)
  *   scmi_perf=2   each domain is also asked for its highest level (the UI is drawn by the CPUs);
  *                 the level it was found at stays the floor that thermal=2 holds it back to
- *   scmi_perf_mhz=N  optional ceiling in MHz for scmi_perf=2 (0: unlimited, full SCMI level table)
+ *   scmi_perf=3   dynamic 50 ms governor (scmi_perf_gov.inc): floor 0, touch boost, battery/thermal caps
+ *   scmi_perf_mhz=N  optional ceiling in MHz for scmi_perf=2/3 (0: unlimited, full SCMI level table)
  *
  * Each domain's attributes (PERFORMANCE_DOMAIN_ATTRIBUTES) are logged: whether this agent may set its
  * level and its limits, whether it has fast channels, its sustained frequency.
@@ -122,7 +123,15 @@ scmi_query(uint32_t message, const uint32_t *in, unsigned nin, uint32_t *out, un
 void hakios_scmi_perf_init(void);
 int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
 int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+bool hakios_scmi_perf_is_governed(void);
+void hakios_scmi_perf_set_thermal_cap(unsigned domain, uint32_t max_level);
+void hakios_scmi_perf_touch(uint64_t prev, uint64_t now);
 static int scmi_set(unsigned domain, uint32_t level);
+
+static bool gov_stopping;
+
+#include "scmi_perf_qos.inc"
+#include "scmi_perf_gov.inc"
 
 void
 hakios_scmi_perf_init(void)
@@ -132,7 +141,7 @@ hakios_scmi_perf_init(void)
 	unsigned words;
 
 	if (!hakios_board_has(HAKIOS_HAS_CPUFREQ_SCMI) ||
-	    !PE_parse_boot_argn("scmi_perf", &enabled, sizeof(enabled)) || enabled < 1 || enabled > 2) {
+	    !PE_parse_boot_argn("scmi_perf", &enabled, sizeof(enabled)) || enabled < 1 || enabled > 3) {
 		return;
 	}
 	PE_parse_boot_argn("scmi_perf_mhz", &cap_mhz, sizeof(cap_mhz));
@@ -253,7 +262,7 @@ hakios_scmi_perf_init(void)
 		scmi_floor[domain] = boot_idx;
 		scmi_domains++;
 	}
-	if (enabled >= 2) {
+	if (enabled == 2) {
 		for (unsigned domain = 0; domain < scmi_domains; domain++) {
 			int status = scmi_set(domain, scmi_top[domain]);
 			uint32_t level = 0;
@@ -276,6 +285,12 @@ hakios_scmi_perf_init(void)
 			}
 		}
 		scmi_handed = scmi_domains;
+	} else if (enabled == 3) {
+		for (unsigned domain = 0; domain < scmi_domains; domain++) {
+			scmi_floor[domain] = 0;
+		}
+		scmi_handed = scmi_domains;
+		gov_start();
 	}
 }
 
@@ -290,6 +305,7 @@ hakios_scmi_perf_quiesce(void)
 {
 	unsigned domain, i;
 
+	__atomic_store_n(&gov_stopping, true, __ATOMIC_RELEASE);
 	for (domain = 0; domain < scmi_domains && scmi_now[domain] == scmi_found[domain]; domain++) {
 	}
 	if (domain == scmi_domains) {

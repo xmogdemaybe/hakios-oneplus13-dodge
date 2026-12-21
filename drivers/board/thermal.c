@@ -59,6 +59,7 @@
 #include "board.h"
 #include "cpufreq_hw.h"
 #include "thermal_core.h"
+#include "tsens.h"
 #include "log.h"
 
 extern void hakios_backlight_set_cap(uint32_t level);
@@ -66,6 +67,8 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern uint32_t hakios_adreno_core_mhz(void);
 extern int hakios_scmi_perf_domain(unsigned domain, uint32_t *found, uint32_t *top);
 extern int hakios_scmi_perf_set(unsigned domain, uint32_t level);
+extern bool hakios_scmi_perf_is_governed(void);
+extern void hakios_scmi_perf_set_thermal_cap(unsigned domain, uint32_t max_level);
 
 #define say hakios_say
 
@@ -90,7 +93,7 @@ static struct th_policy in_force = { 700, 620, 950 };
 /* No threshold above this, from a boot-arg or from root: the critical step is what keeps a phone that runs away
  * from cooking itself, and a critical of 150 C would be none (silicon's junction limit is about 125 C). */
 #define TH_THRESHOLD_MOST       1250
-static vm_offset_t tsens[TH_CONTROLLERS], epss[TH_DOMAINS];
+static vm_offset_t epss[TH_DOMAINS];
 static uint32_t top_row[TH_DOMAINS], floor_row[TH_DOMAINS], row_now[TH_DOMAINS];
 static unsigned groups;                         /* how many groups of cores the board has */
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
@@ -99,6 +102,7 @@ static volatile uint32_t step, most;
 
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
+#include "tsens_read.inc"
 
 /* the rows of the board's groups, as text: "8 8 8" */
 static const char *
@@ -230,7 +234,10 @@ apply(uint32_t s)
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
 		uint32_t row = th_row(top_row[d], floor_row[d], s);
 
-		if (d < groups && scmi && row != row_now[d]) {
+		if (d < groups && scmi && hakios_scmi_perf_is_governed()) {
+			hakios_scmi_perf_set_thermal_cap(d, row);
+			row_now[d] = row;
+		} else if (d < groups && scmi && row != row_now[d]) {
 			if (hakios_scmi_perf_set(d, row) == 0) {
 				row_now[d] = row;
 			}
@@ -259,7 +266,9 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 
 		hottest = t;
 		tell_look(t, which);
-		if (mode >= 2) {
+		if (scmi && hakios_scmi_perf_is_governed()) {
+			hakios_backlight_set_cap(t >= 900 ? 600 : 1000);
+		} else if (mode >= 2) {
 			/*
 			 * applied at every look, not only when the step changes: apply() writes only the groups that are not
 			 * where the step puts them, so a level the firmware refused (an SCMI channel busy, a call that timed
@@ -405,9 +414,7 @@ hakios_thermal_init(void)
 		policy = (struct th_policy){ 700, 620, 950 };
 	}
 	in_force = policy;
-	for (unsigned c = 0; c < TH_CONTROLLERS; c++) {
-		tsens[c] = this_board->thermal.tsens[c] ? ml_io_map(this_board->thermal.tsens[c], 0x200) : 0;
-	}
+	hakios_tsens_init();
 	most = 0;
 	if (scmi) {
 		for (unsigned d = 0; d < groups; d++) {
