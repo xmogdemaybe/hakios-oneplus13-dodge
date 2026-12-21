@@ -27,6 +27,10 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/board_config.h>
+#if defined(GENERIC_PSCI_SMP)
+extern void psci_smp_idle_inhibit_until(uint64_t deadline); /* osfmk/arm64/psci_smp.c */
+#endif
 
 #include "kernel.h"
 
@@ -192,6 +196,8 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 }
 
 /* when a finger last touched the screen, in absolute time */
+#define TOUCH_C4_INHIBIT_MS     600
+static uint64_t touch_c4_inhibit_abs;
 uint64_t hakios_touch_last;
 extern void hakios_scmi_perf_touch(uint64_t prev, uint64_t now);
 
@@ -202,6 +208,11 @@ hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 	uint64_t now = mach_absolute_time();
 
 	__atomic_store_n(&hakios_touch_last, now, __ATOMIC_RELAXED);
+#if defined(GENERIC_PSCI_SMP)
+	if (touch_c4_inhibit_abs != 0) {
+		psci_smp_idle_inhibit_until(now + touch_c4_inhibit_abs);
+	}
+#endif
 	hakios_scmi_perf_touch(prev, now);
 	touch_post(type, finger, x, y, true);
 }
@@ -324,5 +335,8 @@ hakios_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
 	}
+#if defined(GENERIC_PSCI_SMP)
+	nanoseconds_to_absolutetime((uint64_t)TOUCH_C4_INHIBIT_MS * NSEC_PER_MSEC, &touch_c4_inhibit_abs);
+#endif
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 }

@@ -470,7 +470,17 @@ diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/core
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -586,7 +586,12 @@ cpu_idle(void)
+@@ -49,6 +49,9 @@
+ #include <arm/machine_cpu.h>
+ #include <arm/rtclock.h>
+ #include <arm64/proc_reg.h>
++#if defined(GENERIC_PSCI_SMP)
++#include <arm64/psci_smp.h>
++#endif
+ #include <mach/processor_info.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern_xnu.h>
+@@ -586,7 +589,12 @@ cpu_idle(void)
  #endif /* CONFIG_CPU_COUNTERS */
  
  	if (wfi) {
@@ -484,6 +494,15 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		platform_cache_idle_enter();
  #endif
  
+@@ -610,6 +618,8 @@ cpu_idle(void)
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
++#elif defined(GENERIC_PSCI_SMP)
++		psci_smp_cpu_idle();
+ #else
+ 		__builtin_arm_wfi();
+ #endif
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c

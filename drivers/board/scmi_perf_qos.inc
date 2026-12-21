@@ -12,15 +12,21 @@
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
+#include <pexpert/arm64/board_config.h>
+#if defined(GENERIC_PSCI_SMP)
+extern void psci_smp_idle_inhibit_until(uint64_t deadline); /* osfmk/arm64/psci_smp.c */
+#endif
 
 #define QOS_MAX_CPUS            16
 #define QOS_UI_ACTIVE_MS        100
+#define QOS_C4_INHIBIT_MS       50
 
 static bool qos_registered;
 static uint32_t qos_cpu_domain[QOS_MAX_CPUS];
 static uint64_t qos_ui_expiry_at[SCMI_DOMAINS_MAX];
 static uint32_t qos_ui_quanta[SCMI_DOMAINS_MAX];
 static uint64_t qos_ui_active_abs;
+static uint64_t qos_c4_inhibit_abs;
 
 static inline void
 qos_max_u64(uint64_t *slot, uint64_t val)
@@ -47,6 +53,11 @@ qos_state_update(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp,
 	    cpu_id >= QOS_MAX_CPUS) {
 		return;
 	}
+#if defined(GENERIC_PSCI_SMP)
+	if (qos_c4_inhibit_abs != 0) {
+		psci_smp_idle_inhibit_until(timestamp + qos_c4_inhibit_abs);
+	}
+#endif
 	d = __atomic_load_n(&qos_cpu_domain[cpu_id], __ATOMIC_RELAXED);
 	if (d >= scmi_domains) {
 		return;
@@ -70,6 +81,9 @@ qos_register(void)
 		return;
 	}
 	nanoseconds_to_absolutetime((uint64_t)QOS_UI_ACTIVE_MS * NSEC_PER_MSEC, &qos_ui_active_abs);
+#if defined(GENERIC_PSCI_SMP)
+	nanoseconds_to_absolutetime((uint64_t)QOS_C4_INHIBIT_MS * NSEC_PER_MSEC, &qos_c4_inhibit_abs);
+#endif
 	for (unsigned i = 0; i < QOS_MAX_CPUS; i++) {
 		qos_cpu_domain[i] = SCMI_DOMAINS_MAX;
 	}

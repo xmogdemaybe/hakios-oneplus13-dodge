@@ -64,11 +64,22 @@ extern void loader_log_line(const char *line);     /* osfmk/arm64/loader_return.
 
 #if defined(GENERIC_PSCI_SMP)
 
+#define PSCI_VERSION            0x84000000u
 #define PSCI_CPU_OFF            0x84000002u
 #define PSCI_CPU_ON             0xC4000003u
 #define PSCI_AFFINITY_INFO      0xC4000004u
 #define PSCI_SYSTEM_RESET       0x84000009u
+#define PSCI_FEATURES           0x8400000Au
+#define PSCI_CPU_SUSPEND        0xC4000001u
 #define PSCI_AFFINITY_OFF       1
+
+#define PSCI_RET_NOT_SUPPORTED  (-1)
+#define PSCI_RET_DENIED         (-3)
+
+#define PSCI_C4_STATE_ID        0x00000004u
+#define PSCI_C4_MIN_RES_C0_US   560u
+#define PSCI_C4_MIN_RES_C1_US   686u
+#define PSCI_C4_DENIED_LATCH    64u
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
@@ -105,6 +116,16 @@ static int      psci_smp_stop_owner = -1;       /* the processor that began the 
 static bool     psci_smp_boot_wanted;           /* it was not the boot processor: that one is to finish */
 static bool     psci_smp_boot_busy;             /* ... and has begun to */
 static bool     psci_smp_stopping;              /* every other core switches itself off */
+
+static bool     psci_idle_enabled;
+static bool     psci_idle_disabled;
+static uint64_t psci_c4_min_ticks[2];
+static uint64_t psci_c4_inhibit_until;
+static uint64_t psci_c4_inhibit_skips[MAX_CPUS];
+static uint64_t psci_c4_count[MAX_CPUS];
+static uint64_t psci_c4_ticks[MAX_CPUS];
+static uint64_t psci_c4_err_count[MAX_CPUS];
+static uint64_t psci_c4_denied_count[MAX_CPUS];
 
 static int64_t
 psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
@@ -175,6 +196,132 @@ psci_smp_init(void)
 		    found ? "found" : "not found", found ? size : 0, psci_smp_loader_entry);
 		loader_log_line(line);
 	}
+	{
+		static bool psci_probe_done;
+		uint32_t idle_arg = 0;
+		bool want_idle = false;
+		int64_t ver, feat;
+		uint32_t major = 0, minor = 0, feat_bits = 0;
+		char line[160];
+
+		if (psci_probe_done) {
+			return;
+		}
+		psci_probe_done = true;
+		want_idle = PE_parse_boot_argn("psci_idle", &idle_arg, sizeof(idle_arg)) && idle_arg == 1;
+		ver = (int32_t)psci_call(PSCI_VERSION, 0, 0, 0);
+		if (ver >= 0) {
+			major = ((uint32_t)ver >> 16) & 0x7fffu;
+			minor = (uint32_t)ver & 0xffffu;
+			if (major >= 1) {
+				feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
+				if (feat >= 0) {
+					feat_bits = (uint32_t)feat;
+					if (want_idle) {
+						nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C0_US * NSEC_PER_USEC,
+						    &psci_c4_min_ticks[0]);
+						nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C1_US * NSEC_PER_USEC,
+						    &psci_c4_min_ticks[1]);
+						if (psci_c4_min_ticks[0] != 0 && psci_c4_min_ticks[1] != 0) {
+							os_atomic_store(&psci_idle_enabled, true, release);
+						}
+					}
+				}
+			}
+		}
+		snprintf(line, sizeof(line),
+		    "psci: method=%s version=%u.%u cpu_suspend=0x%x psci_idle=%u min_ticks=%llu/%llu\n",
+		    psci_smp_hvc ? "hvc" : "smc", major, minor, feat_bits,
+		    os_atomic_load(&psci_idle_enabled, relaxed) ? 1u : 0u,
+		    (unsigned long long)psci_c4_min_ticks[0],
+		    (unsigned long long)psci_c4_min_ticks[1]);
+		loader_log_line(line);
+	}
+}
+
+void
+psci_smp_idle_inhibit_until(uint64_t deadline)
+{
+	uint64_t cur = os_atomic_load(&psci_c4_inhibit_until, relaxed);
+
+	while (cur < deadline &&
+	    !os_atomic_cmpxchg(&psci_c4_inhibit_until, cur, deadline, relaxed)) {
+		cur = os_atomic_load(&psci_c4_inhibit_until, relaxed);
+	}
+}
+
+void
+psci_smp_cpu_idle(void)
+{
+	cpu_data_t *cdp;
+	uint64_t now, pop, start, elapsed;
+	unsigned cluster;
+	int cpu;
+	int64_t status;
+
+	if (!os_atomic_load(&psci_idle_enabled, acquire) ||
+	    os_atomic_load(&psci_idle_disabled, acquire) ||
+	    os_atomic_load(&psci_smp_stopping, acquire)) {
+		__builtin_arm_wfi();
+		return;
+	}
+	cpu = cpu_number();
+	if (cpu < 0 || cpu >= MAX_CPUS) {
+		__builtin_arm_wfi();
+		return;
+	}
+	cdp = current_cpu_datap();
+	now = mach_absolute_time();
+	if (now < os_atomic_load(&psci_c4_inhibit_until, relaxed)) {
+		os_atomic_store(&psci_c4_inhibit_skips[cpu], psci_c4_inhibit_skips[cpu] + 1, relaxed);
+		__builtin_arm_wfi();
+		return;
+	}
+	pop = cdp->rtcPop;
+	if (cdp->cpu_idle_pop > now && (pop <= now || cdp->cpu_idle_pop < pop)) {
+		pop = cdp->cpu_idle_pop;
+	}
+	cluster = (cdp->cpu_phys_id & 0x10000u) ? 1u : 0u;
+	if (pop <= now || (pop - now) < psci_c4_min_ticks[cluster]) {
+		__builtin_arm_wfi();
+		return;
+	}
+	start = mach_absolute_time();
+	status = (int32_t)psci_call(PSCI_CPU_SUSPEND, PSCI_C4_STATE_ID, 0, 0);
+	elapsed = mach_absolute_time() - start;
+	if (status == 0) {
+		os_atomic_store(&psci_c4_count[cpu], psci_c4_count[cpu] + 1, relaxed);
+		os_atomic_store(&psci_c4_ticks[cpu], psci_c4_ticks[cpu] + elapsed, relaxed);
+		return;
+	}
+	os_atomic_store(&psci_c4_err_count[cpu], psci_c4_err_count[cpu] + 1, relaxed);
+	if (status != PSCI_RET_DENIED) {
+		if (!os_atomic_xchg(&psci_idle_disabled, true, acq_rel)) {
+			char line[120];
+			snprintf(line, sizeof(line),
+			    "psci: cpu %d C4 suspend failed: %lld (%s); falling back to WFI\n",
+			    cpu, (long long)status, psci_error(status));
+			loader_log_line(line);
+		}
+	} else {
+		uint64_t total_ok = 0, total_denied = 0;
+
+		os_atomic_store(&psci_c4_denied_count[cpu], psci_c4_denied_count[cpu] + 1, relaxed);
+		for (int i = 0; i < MAX_CPUS; i++) {
+			total_ok += os_atomic_load(&psci_c4_count[i], relaxed);
+			total_denied += os_atomic_load(&psci_c4_denied_count[i], relaxed);
+		}
+		if (total_ok == 0 && total_denied >= PSCI_C4_DENIED_LATCH) {
+			if (!os_atomic_xchg(&psci_idle_disabled, true, acq_rel)) {
+				char line[120];
+				snprintf(line, sizeof(line),
+				    "psci: cpu %d C4 persistently denied (%llu, 0 ok); falling back to WFI\n",
+				    cpu, (unsigned long long)total_denied);
+				loader_log_line(line);
+			}
+		}
+	}
+	__builtin_arm_wfi();
 }
 
 /* A processor other than the boot processor says how far it has come. */
@@ -454,6 +601,38 @@ psci_smp_stop_others(void)
 		    psci_call(PSCI_AFFINITY_INFO, cdp->cpu_phys_id, 0, 0) != PSCI_AFFINITY_OFF) {
 			psci_smp_note(" did not stop: it is left running\n", cpu);
 		}
+	}
+	{
+		uint64_t c0 = 0, c1 = 0, c0_ticks = 0, c1_ticks = 0;
+		uint64_t c0_ns = 0, c1_ns = 0, skips = 0, err = 0, denied = 0;
+		char line[192];
+
+		for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
+			cpu_data_t *cdp = cpu_datap(cpu);
+			uint64_t n = os_atomic_load(&psci_c4_count[cpu], relaxed);
+			uint64_t t = os_atomic_load(&psci_c4_ticks[cpu], relaxed);
+
+			if (cdp != NULL && (cdp->cpu_phys_id & 0x10000u)) {
+				c1 += n;
+				c1_ticks += t;
+			} else {
+				c0 += n;
+				c0_ticks += t;
+			}
+			skips += os_atomic_load(&psci_c4_inhibit_skips[cpu], relaxed);
+			err += os_atomic_load(&psci_c4_err_count[cpu], relaxed);
+			denied += os_atomic_load(&psci_c4_denied_count[cpu], relaxed);
+		}
+		absolutetime_to_nanoseconds(c0_ticks, &c0_ns);
+		absolutetime_to_nanoseconds(c1_ticks, &c1_ns);
+		snprintf(line, sizeof(line),
+		    "psci: c4 summary c0=%llu (%llums) c1=%llu (%llums) inhibit_skips=%llu err=%llu denied=%llu disabled=%u\n",
+		    (unsigned long long)c0, (unsigned long long)(c0_ns / NSEC_PER_MSEC),
+		    (unsigned long long)c1, (unsigned long long)(c1_ns / NSEC_PER_MSEC),
+		    (unsigned long long)skips, (unsigned long long)err,
+		    (unsigned long long)denied,
+		    os_atomic_load(&psci_idle_disabled, relaxed) ? 1u : 0u);
+		loader_log_line(line);
 	}
 }
 
