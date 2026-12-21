@@ -7,8 +7,9 @@
  *   - Edge-only touch boost wake via hakios_scmi_perf_touch() (550 ms window, target <= 2500 MHz).
  *   - Per-domain progressive thermal loop using shared hakios_tsens_hottest_group() with monotonic timers:
  *       >= 95.0 C or !valid -> floor; >= 90.0 C (50 ms/step down); >= 82.0 C shed above boost;
- *       74.0..82.0 C proportional envelope clamp above boost;
- *       < 82.0 C -> boost (100 ms/step up); < 80.0 C -> env_cap (200 ms/step up).
+ *       d0: 80.0..86.0 C proportional envelope clamp, < 86.0 C -> boost (100 ms), < 84.0 C -> env_cap (200 ms);
+ *       d1: 74.0..82.0 C proportional envelope clamp, < 82.0 C -> boost (100 ms), < 80.0 C -> env_cap (200 ms).
+ *       d0 may jump directly above boost when valid && t < 80.0 C; d1 keeps the +2 step/tick rise cap.
  *   - Battery temperature guard via hakios_battery_temperature():
  *       >= 42 C (clear < 40 C) -> cap to boost level;
  *       >= 45 C (clear < 43 C) -> cap to floor (level 0).
@@ -44,6 +45,9 @@ extern uint64_t hakios_touch_last;
 #define GOV_HOT_TENTHS          900
 #define GOV_RELEASE_TENTHS      820
 #define GOV_RELEASE_FULL_TENTHS 800
+#define GOV_D0_DERATE_TENTHS       800
+#define GOV_D0_RELEASE_TENTHS      860
+#define GOV_D0_RELEASE_FULL_TENTHS 840
 #define GOV_CUT_TENTHS          950
 #define GOV_HOT_STEP_MS         50
 #define GOV_RECOVER_FAST_MS     100
@@ -111,6 +115,9 @@ gov_update_thermal(unsigned d, uint64_t now)
 {
 	uint32_t cap = __atomic_load_n(&gov_thermal_cap[d], __ATOMIC_RELAXED);
 	int32_t t = GOV_TENTHS_NONE;
+	int32_t derate = (d == 0) ? GOV_D0_DERATE_TENTHS : GOV_DERATE_TENTHS;
+	int32_t release = (d == 0) ? GOV_D0_RELEASE_TENTHS : GOV_RELEASE_TENTHS;
+	int32_t release_full = (d == 0) ? GOV_D0_RELEASE_FULL_TENTHS : GOV_RELEASE_FULL_TENTHS;
 	bool raw = false;
 	bool valid = hakios_tsens_hottest_group(d, &t, &raw);
 
@@ -152,33 +159,33 @@ gov_update_thermal(unsigned d, uint64_t now)
 			uint32_t env_cap = scmi_top[d];
 
 			gov_hot_since[d] = 0;
-			if (t >= GOV_DERATE_TENTHS) {
-				if (t >= GOV_RELEASE_TENTHS) {
+			if (t >= derate) {
+				if (t >= release) {
 					env_cap = gov_boost[d];
 				} else if (scmi_top[d] > gov_boost[d]) {
 					env_cap = gov_boost[d] +
-					    ((scmi_top[d] - gov_boost[d]) * (uint32_t)(GOV_RELEASE_TENTHS - t)) /
-					    (uint32_t)(GOV_RELEASE_TENTHS - GOV_DERATE_TENTHS);
+					    ((scmi_top[d] - gov_boost[d]) * (uint32_t)(release - t)) /
+					    (uint32_t)(release - derate);
 				}
 				if (cap > env_cap) {
 					cap = env_cap;
 				}
 			}
-			if (t < GOV_RELEASE_TENTHS && cap < gov_boost[d]) {
+			if (t < release && cap < gov_boost[d]) {
 				if (gov_cool_since[d] == 0) {
 					gov_cool_since[d] = now;
 				} else if (now - gov_cool_since[d] >= gov_recover_fast_abs) {
 					gov_cool_since[d] = now;
 					cap++;
 				}
-			} else if (t < GOV_RELEASE_FULL_TENTHS && cap < env_cap) {
+			} else if (t < release_full && cap < env_cap) {
 				if (gov_cool_since[d] == 0) {
 					gov_cool_since[d] = now;
 				} else if (now - gov_cool_since[d] >= gov_recover_slow_abs) {
 					gov_cool_since[d] = now;
 					cap++;
 				}
-			} else if (t < GOV_RELEASE_TENTHS) {
+			} else if (t < release) {
 				gov_cool_since[d] = 0;
 			}
 		}
@@ -313,10 +320,14 @@ gov_thread(__unused void *argument, __unused wait_result_t result)
 				gov_bg_caps[d]++;
 			}
 			if (want > gov_boost[d]) {
-				uint32_t rise_cap = MAX(cur, gov_boost[d]) + 2;
+				bool d0_cool = (d == 0 && gov_last_valid[d] && gov_last_t[d] < GOV_D0_DERATE_TENTHS);
 
-				if (want > rise_cap) {
-					want = rise_cap;
+				if (!d0_cool) {
+					uint32_t rise_cap = MAX(cur, gov_boost[d]) + 2;
+
+					if (want > rise_cap) {
+						want = rise_cap;
+					}
 				}
 			}
 			eff_cap = MIN(MIN(tcap, bcap), scmi_top[d]);
