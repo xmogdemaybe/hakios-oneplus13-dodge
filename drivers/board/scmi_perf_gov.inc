@@ -24,6 +24,7 @@
 
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 extern int hakios_battery_temperature(void);
+extern void adreno8_speed_idle_tick(void);
 extern uint64_t hakios_touch_last;
 
 #define GOV_MAX_CPUS            16
@@ -362,6 +363,9 @@ gov_thread(__unused void *argument, __unused wait_result_t result)
 					    d, scmi_level_khz[d][want], status);
 				}
 			}
+		}
+		if (!__atomic_load_n(&gov_stopping, __ATOMIC_ACQUIRE)) {
+			adreno8_speed_idle_tick();
 		}
 		if (!short_span) {
 			then = now;

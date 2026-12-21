@@ -518,6 +518,7 @@ adreno8_quiesce(void)
 void
 adreno8_return_quiesce(void)
 {
+	adreno8_speed_quiesce();
 	if (adreno8_gmu.base != 0 && adreno8_gmu_runs) {
 		adreno8_wr(adreno8_gmu.base + GMU_GMU2HOST_MASK, ~0u);
 		adreno8_wr(adreno8_gmu.base + GMU_AHB_FENCE_CLR, ~0u);

@@ -30,6 +30,7 @@ adreno8_step_service(void)
 		adreno8_bo_stop();
 		return false;
 	}
+	adreno8_dvfs_enable();
 	adreno8_say("adreno8: HakiosGPU registered with A830 BOs and standard HWSCHED submission\n");
 	return true;
 }
@@ -115,11 +116,16 @@ a8_dispatch_to_memory(void *start, uint64_t size)
 static uint32_t
 a8_dispatch_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
+	uint32_t fence;
+
 	if (!a8_dispatch_active()) {
 		return 0;
 	}
+	adreno8_dvfs_lock();
 	adreno8_speed_tick();
-	return adreno8_context_submit(addresses, words, count);
+	fence = adreno8_context_submit(addresses, words, count);
+	adreno8_dvfs_unlock();
+	return fence;
 }
 
 static bool
@@ -191,6 +197,7 @@ a8_dispatch_report(const char *why)
 	if (!hakios_board_has(HAKIOS_HAS_GPU_A830)) {
 		return;
 	}
+	adreno8_dvfs_lock();
 	adreno8_say("adreno8: HakiosGPU %s; last timestamp %u, retired %u; SMMU fault %u\n",
 	    why, adreno8_context_last(), adreno8_context_retired(), adreno8_gpu_faulted());
 	for (unsigned i = 0; i < 30 && adreno8_hfi_poll(); i++) {
@@ -204,10 +211,12 @@ a8_dispatch_report(const char *why)
 	    (int32_t)(adreno8_context_retired() - adreno8_context_last()) >= 0) {
 		adreno8_say("adreno8: HakiosGPU completed late (retired %u, last %u, fault 0); continuing without stopping GPU\n",
 		    adreno8_context_retired(), adreno8_context_last());
+		adreno8_dvfs_unlock();
 		return;
 	}
 	adreno8_gpu_hang_dump();
 	adreno8_bo_stop();
+	adreno8_dvfs_unlock();
 }
 
 static bool
@@ -222,10 +231,13 @@ a8_dispatch_stop(void)
 	if (!hakios_board_has(HAKIOS_HAS_GPU_A830)) {
 		return;
 	}
+	adreno8_speed_quiesce();
+	adreno8_dvfs_lock();
 	if (adreno8_bo_ready()) {
 		(void)adreno8_context_close();
 	}
 	adreno8_bo_stop();
+	adreno8_dvfs_unlock();
 }
 
 static const struct hakios_gpu_backend adreno8_gpu_backend = {

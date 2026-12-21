@@ -425,6 +425,16 @@ bool
 adreno8_step_gx_power(void);
 void
 adreno8_speed_tick(void);
+void
+adreno8_speed_idle_tick(void);
+void
+adreno8_speed_quiesce(void);
+void
+adreno8_dvfs_enable(void);
+void
+adreno8_dvfs_lock(void);
+void
+adreno8_dvfs_unlock(void);
 extern uint64_t adreno8_retired_total;
 void
 adreno8_speed_state(uint32_t *mhz, uint32_t *changes);
