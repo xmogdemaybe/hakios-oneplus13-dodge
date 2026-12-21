@@ -51,7 +51,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `adreno8_floor` | — |
 | `adreno8_gmuclk` | adreno8_gmuclk=2 full stages 1..5 or 1..17 and later: highest supported CX/MX WRITE completion; same explicit zero parameters, no preceding ARC READ, keep=1 return=0; retain requests until cold reset; stage 17 and later permit START and CP commands |
 | `adreno8_gpu_stall` | adreno8_gpu_stall=1 diagnostic only: stall faults in GPU contexts 0 and 3; poll fault registers with context fault interrupts disabled; |
-| `adreno8_inflight` | adreno8_inflight=N submissions the context queue may hold ahead of the GPU, 1 to 8 (default 4); 1 waits for each submission before the next, as stage 23 first did |
+| `adreno8_inflight` | adreno8_inflight=N submissions the context queue may hold ahead of the GPU, 1 to 32 (default 16); 1 waits for each submission before the next, as stage 23 first did |
 | `adreno8_keep` | adreno8_keep=1 retain resources; stage 15 requires a cold reset before memory reuse |
 | `adreno8_only` | adreno8_only=K execute only step K; its prerequisites must already exist in this kernel |
 | `adreno8_pause` | adreno8_pause=MS pause before access groups in the newest step (default 2200 ms) |
